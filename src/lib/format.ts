@@ -86,3 +86,104 @@ export function fallbackSearchSource(
   const candidate = primary === item.download_url ? item.magnet_url : item.download_url;
   return candidate && candidate !== primary ? candidate : null;
 }
+
+function parseSizeTokenToBytes(raw: string): number | null {
+  const m = raw.trim().match(/^(\d+(?:\.\d+)?)\s*(b|kb|kib|mb|mib|gb|gib|tb|tib)?$/i);
+  if (!m) return null;
+  const val = parseFloat(m[1]);
+  if (Number.isNaN(val)) return null;
+  const unit = (m[2] ?? 'b').toLowerCase();
+  const mult =
+    unit === 'tb' || unit === 'tib'
+      ? 1024 ** 4
+      : unit === 'gb' || unit === 'gib'
+        ? 1024 ** 3
+        : unit === 'mb' || unit === 'mib'
+          ? 1024 ** 2
+          : unit === 'kb' || unit === 'kib'
+            ? 1024
+            : 1;
+  return Math.floor(val * mult);
+}
+
+/**
+ * Matches a search result against an inline Query DSL string supporting:
+ * - `"exact phrase"`
+ * - `-exclude`
+ * - `size:>1.5GB` / `size:<500MB` / `min_size:1GB` / `max_size:10GB`
+ * - `source:<provider>`
+ * - `verified:true`
+ */
+export function matchesSearchRefineDsl(
+  item: {
+    title: string;
+    indexer_id: string;
+    indexer_name: string;
+    sources?: string[];
+    category: string | null;
+    size_bytes: number;
+    verified: boolean;
+    uploader?: string | null;
+  },
+  rawQuery: string,
+): boolean {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return true;
+
+  const haystack = [
+    item.title,
+    item.indexer_name,
+    item.category ?? '',
+    item.uploader ?? '',
+    ...(item.sources ?? []),
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  // Extract quoted phrases first
+  const tokens: string[] = [];
+  const regex = /"([^"]+)"|(\S+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(trimmed)) !== null) {
+    if (match[1]) {
+      if (!haystack.includes(match[1].toLowerCase())) return false;
+    } else if (match[2]) {
+      tokens.push(match[2]);
+    }
+  }
+
+  for (const tok of tokens) {
+    const low = tok.toLowerCase();
+    if (low.startsWith('-') && low.length > 1) {
+      if (haystack.includes(low.slice(1))) return false;
+      continue;
+    }
+    if (low.startsWith('source:') && low.length > 7) {
+      const target = low.slice(7);
+      const srcHay = [item.indexer_id, item.indexer_name, ...(item.sources ?? [])]
+        .join(' ')
+        .toLowerCase();
+      if (!srcHay.includes(target)) return false;
+      continue;
+    }
+    if (low === 'verified:true' || low === 'is:verified') {
+      if (!item.verified) return false;
+      continue;
+    }
+    if (low.startsWith('size:>') || low.startsWith('min_size:')) {
+      const arg = low.startsWith('size:>') ? low.slice(6) : low.slice(9);
+      const minB = parseSizeTokenToBytes(arg);
+      if (minB !== null && item.size_bytes < minB) return false;
+      continue;
+    }
+    if (low.startsWith('size:<') || low.startsWith('max_size:')) {
+      const arg = low.startsWith('size:<') ? low.slice(6) : low.slice(9);
+      const maxB = parseSizeTokenToBytes(arg);
+      if (maxB !== null && item.size_bytes > maxB) return false;
+      continue;
+    }
+    if (!haystack.includes(low)) return false;
+  }
+
+  return true;
+}

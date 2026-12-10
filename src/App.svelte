@@ -12,6 +12,7 @@
     SearchCategory,
     SearchResponse,
     SearchResultItem,
+    SearchStreamEvent,
     TelemetrySnapshot,
     TorrentInspectorDetail,
     TorrentSummary,
@@ -27,7 +28,11 @@
   import SettingsView from './components/SettingsView.svelte';
   import IntakeModal from './components/IntakeModal.svelte';
   import CommandPalette from './components/CommandPalette.svelte';
-  import { fallbackSearchSource, preferredSearchSource } from './lib/format';
+  import {
+    fallbackSearchSource,
+    matchesSearchRefineDsl,
+    preferredSearchSource,
+  } from './lib/format';
 
   const TORRENT_OP_TIMEOUT_MS = 35_000;
 
@@ -115,9 +120,11 @@
   let searchMinSeeders = $state<number>(0);
   let searchQualityFilter = $state<string>('All');
   let searchRefineText = $state('');
+  let searchSourceFilter = $state<string | null>(null);
   let autoGrabBest = $state(false);
   let deepSearch = $state(false);
   let searchLoading = $state(false);
+  let activeSearchSeq = 0;
   let searchResults = $state<SearchResultItem[]>([]);
   let searchProviderStats = $state<ProviderSearchStat[]>([]);
   let searchMeta = $state<{
@@ -181,20 +188,20 @@
   });
 
   let displayedSearchResults = $derived.by(() => {
-    const refine = searchRefineText.trim().toLowerCase();
     const qual = searchQualityFilter;
     const minS = searchMinSeeders;
+    const srcFilter = searchSourceFilter?.toLowerCase() ?? null;
     const filtered = searchResults.filter((item) => {
       if (minS > 0 && item.seeders < minS) return false;
       if (qual !== 'All' && !(item.quality_tags ?? []).includes(qual)) return false;
-      if (
-        refine &&
-        !item.title.toLowerCase().includes(refine) &&
-        !item.indexer_name.toLowerCase().includes(refine) &&
-        !(item.category?.toLowerCase().includes(refine) ?? false)
-      ) {
-        return false;
+      if (srcFilter) {
+        const matchesSrc =
+          item.indexer_id.toLowerCase() === srcFilter ||
+          item.indexer_name.toLowerCase().includes(srcFilter) ||
+          (item.sources ?? []).some((s) => s.toLowerCase().includes(srcFilter));
+        if (!matchesSrc) return false;
       }
+      if (!matchesSearchRefineDsl(item, searchRefineText)) return false;
       return true;
     });
 
@@ -508,12 +515,23 @@
     );
     try {
       settings = await invoke<AppSettings>('save_settings', { settings });
-      if (searchQuery.trim()) {
-        await runNativeSearch();
-      }
     } catch (e) {
       notify(`Engine toggle error: ${e}`);
     }
+  }
+
+  function handleEngineChipClick(providerId: string, providerName: string, forceToggle: boolean) {
+    if (forceToggle || searchResults.length === 0) {
+      if (searchSourceFilter === providerId) searchSourceFilter = null;
+      void toggleBuiltinProvider(providerId);
+      return;
+    }
+    const shortName = providerName.replace(' Meta-Index', '').toLowerCase();
+    const nextFilter =
+      searchSourceFilter === providerId || searchSourceFilter === shortName
+        ? null
+        : providerId;
+    searchSourceFilter = nextFilter;
   }
 
   async function quickGrabResult(item: SearchResultItem, streamImmediately = false) {
@@ -575,17 +593,82 @@
     }
   }
 
+  async function runBrowseTrending() {
+    const seq = ++activeSearchSeq;
+    searchLoading = true;
+    searchHasRun = true;
+    searchSourceFilter = null;
+    try {
+      const resp = await invoke<SearchResponse>('browse_trending', {
+        category: searchCategory,
+        limit: 80,
+      });
+      if (seq !== activeSearchSeq) return;
+      searchResults = resp.items;
+      searchProviderStats = resp.provider_stats;
+      searchMeta = {
+        total_raw_hits: resp.total_raw_hits,
+        elapsed_ms: resp.elapsed_ms,
+        cached: resp.cached,
+        deep: false,
+        query_variants: [],
+      };
+    } catch (e) {
+      if (seq === activeSearchSeq) notify(`Trending browse failed: ${e}`);
+    } finally {
+      if (seq === activeSearchSeq) searchLoading = false;
+    }
+  }
+
   async function runNativeSearch(overrideQuery?: string, overrideCategory?: SearchCategory) {
     if (overrideQuery !== undefined) searchQuery = overrideQuery;
     if (overrideCategory !== undefined) searchCategory = overrideCategory;
     const q = searchQuery.trim();
     if (!q) return;
 
+    const seq = ++activeSearchSeq;
     searchLoading = true;
     searchHasRun = true;
+    searchSourceFilter = null;
+    searchResults = [];
+    searchProviderStats = [];
+    searchMeta = null;
     rememberSearchQuery(q);
+
     try {
-      const resp = await invoke<SearchResponse>('search_torrents', {
+      let finalResp: SearchResponse | null = null;
+      const onEvent = new Channel<SearchStreamEvent>();
+      onEvent.onmessage = (ev) => {
+        if (seq !== activeSearchSeq) return;
+        if (ev.kind === 'batch') {
+          searchResults = ev.items;
+          searchProviderStats = ev.provider_stats;
+          searchMeta = {
+            total_raw_hits: ev.total_raw_hits,
+            elapsed_ms: ev.elapsed_ms,
+            cached: false,
+            deep: deepSearch,
+          };
+        } else if (ev.kind === 'swarm_enriched') {
+          searchResults = ev.items;
+          if (searchMeta) {
+            searchMeta = { ...searchMeta, elapsed_ms: ev.elapsed_ms };
+          }
+        } else if (ev.kind === 'done') {
+          finalResp = ev.response;
+          searchResults = ev.response.items;
+          searchProviderStats = ev.response.provider_stats;
+          searchMeta = {
+            total_raw_hits: ev.response.total_raw_hits,
+            elapsed_ms: ev.response.elapsed_ms,
+            cached: ev.response.cached,
+            deep: ev.response.deep,
+            query_variants: ev.response.query_variants,
+          };
+        }
+      };
+
+      await invoke('search_torrents_stream', {
         req: {
           query: q,
           category: searchCategory,
@@ -594,21 +677,16 @@
           limit_per_provider: deepSearch ? 250 : 80,
           deep: deepSearch,
         },
+        onEvent,
       });
-      searchResults = resp.items;
-      searchProviderStats = resp.provider_stats;
-      searchMeta = {
-        total_raw_hits: resp.total_raw_hits,
-        elapsed_ms: resp.elapsed_ms,
-        cached: resp.cached,
-        deep: resp.deep,
-        query_variants: resp.query_variants,
-      };
 
-      if (resp.items.length === 0) {
+      if (seq !== activeSearchSeq) return;
+      const doneItems = finalResp ? (finalResp as SearchResponse).items : searchResults;
+
+      if (doneItems.length === 0) {
         notify('0 matches found — try broadening category or enabling Deep Search');
       } else if (autoGrabBest) {
-        const bestCandidate = resp.items.find(
+        const bestCandidate = doneItems.find(
           (i) =>
             !i.suspicious &&
             i.seeders >= Math.max(1, searchMinSeeders) &&
@@ -620,9 +698,9 @@
         }
       }
     } catch (e) {
-      notify(`Search failed: ${e}`);
+      if (seq === activeSearchSeq) notify(`Search failed: ${e}`);
     } finally {
-      searchLoading = false;
+      if (seq === activeSearchSeq) searchLoading = false;
     }
   }
 
@@ -808,6 +886,7 @@
         bind:searchMinSeeders
         bind:searchQualityFilter
         bind:searchRefineText
+        bind:searchSourceFilter
         {autoGrabBest}
         {deepSearch}
         {searchLoading}
@@ -822,6 +901,7 @@
         {torrentsByHash}
         bind:searchInputEl
         onRunSearch={runNativeSearch}
+        onBrowseTrending={runBrowseTrending}
         onToggleDeepSearch={() => {
           deepSearch = !deepSearch;
           if (searchQuery.trim()) runNativeSearch();
@@ -829,7 +909,7 @@
         onToggleAutoGrab={() => (autoGrabBest = !autoGrabBest)}
         onOpenSettings={() => (activeView = 'settings')}
         onClearRecent={clearRecentSearches}
-        onToggleProvider={toggleBuiltinProvider}
+        onSelectProviderChip={handleEngineChipClick}
         onQuickGrab={quickGrabResult}
         onOpenIntake={(url) => openIntakeModal(url)}
         onLaunchStream={(hash) => launchStream(hash)}

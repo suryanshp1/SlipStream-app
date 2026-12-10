@@ -39,9 +39,11 @@ use crate::{
     engine::{AddRequest, EngineConfig, LibrqbitEngine, TorrentEngine, TorrentSummary},
     power::{evaluate_guards, PowerAndDiskStatus, PowerAssertionManager, PowerDiskConfig},
     search::{
-        deduplicate_and_rank_results, default_builtin_providers, reconcile_builtin_providers,
-        search_all_sources, BuiltinProviderConfig, SearchQueryRequest, SearchResponse,
-        SearchResultItem, TorznabIndexerConfig,
+        deduplicate_and_rank_results, default_builtin_providers, filter_and_sort_cached_items,
+        query_apibay_trending, reconcile_builtin_providers, search_all_sources_stream,
+        search_all_sources_with_pool, BuiltinProviderConfig, SearchCategory, SearchHttpPool,
+        SearchQueryRequest, SearchResponse, SearchResultItem, SearchStreamEvent,
+        TorznabIndexerConfig,
     },
     security::stamp_quarantine_tree,
     services::{start_localhost_http_server, start_unix_socket_server},
@@ -153,6 +155,10 @@ pub struct SlipstreamDaemon {
     categories: RwLock<HashMap<String, String>>,
     rss_seen: RwLock<HashSet<String>>,
     search_cache: RwLock<HashMap<String, (Instant, SearchResponse)>>,
+    search_pool: Arc<SearchHttpPool>,
+    search_inflight: tokio::sync::Mutex<
+        HashMap<String, Arc<tokio::sync::watch::Sender<Option<SearchResponse>>>>,
+    >,
     stream_token: String,
     http_port: AtomicU16,
     low_disk_auto_paused: AtomicBool,
@@ -248,6 +254,8 @@ impl SlipstreamDaemon {
             categories: RwLock::new(default_cats),
             rss_seen: RwLock::new(HashSet::new()),
             search_cache: RwLock::new(HashMap::new()),
+            search_pool: Arc::new(SearchHttpPool::new()),
+            search_inflight: tokio::sync::Mutex::new(HashMap::new()),
             stream_token,
             http_port: AtomicU16::new(settings.localhost_http_port),
             low_disk_auto_paused: AtomicBool::new(false),
@@ -339,7 +347,7 @@ impl SlipstreamDaemon {
             outbound_non_bittorrent_summary: vec![
                 "Zero analytics, zero telemetry, zero crash-reporting beacons, zero ad SDKs, zero license servers (100% Free & Open Forever).".to_string(),
                 "VPN Leak Diagnostics (only when manually clicked by user): GET https://api.ipify.org bound to active utun interface.".to_string(),
-                "Built-in public search engines (Knaben, Bitsearch, Torrents-CSV, ApiBay, Nyaa, Internet Archive, SubsPlease, Tokyo Toshokan, DMHY, ACG.RIP, Mikan, FitGirl Repacks — each individually toggleable) + user Torznab / Cardigann / RSS feeds: queried strictly on user search over active IP_BOUND_IF VPN interface or SOCKS5 proxy (fail-closed if kill-switch active).".to_string(),
+                "Built-in public search engines (Knaben, Bitsearch, Torrents-CSV, ApiBay, Nyaa, Internet Archive, SubsPlease, Tokyo Toshokan, DMHY, ACG.RIP, Mikan, FitGirl Repacks — each individually toggleable) + user Torznab / Cardigann / RSS feeds + optional BEP-15 UDP tracker swarm scrape (tracker.opentrackr.org, open.stealth.si): queried strictly on user search over active IP_BOUND_IF VPN interface (UDP scrape disabled when SOCKS5 proxy or kill-switch is active).".to_string(),
             ],
         }
     }
@@ -405,11 +413,27 @@ impl SlipstreamDaemon {
         };
 
         {
+            let prev = self.settings.read();
+            for p in &updated.builtin_providers {
+                if p.enabled
+                    && prev
+                        .builtin_providers
+                        .iter()
+                        .any(|old| old.id == p.id && !old.enabled)
+                {
+                    self.search_pool.reset_provider(&p.id);
+                }
+            }
+        }
+        {
             let mut s = self.settings.write();
             *s = updated.clone();
             self.persist_settings_locked(&s);
         }
         self.search_cache.write().clear();
+        if needs_session_rebind {
+            self.search_pool.clear_clients();
+        }
 
         if needs_session_rebind {
             self.reconcile_vpn_and_session(true).await;
@@ -425,6 +449,62 @@ impl SlipstreamDaemon {
         if let Ok(json) = serde_json::to_string_pretty(s) {
             let _ = std::fs::write(path, json);
         }
+    }
+
+    fn compute_search_cache_key(
+        &self,
+        req: &SearchQueryRequest,
+        builtin: &[BuiltinProviderConfig],
+        torznab: &[TorznabIndexerConfig],
+        yamls: &[String],
+        bound: Option<&str>,
+        proxy: Option<&str>,
+    ) -> String {
+        build_search_cache_key(req, builtin, torznab, yamls, bound, proxy)
+    }
+
+    pub fn search_pool(&self) -> &Arc<SearchHttpPool> {
+        &self.search_pool
+    }
+
+    pub async fn browse_trending(
+        &self,
+        category: SearchCategory,
+        limit: Option<usize>,
+    ) -> Result<SearchResponse> {
+        if *self.shield_status.read() == ShieldStatus::HaltedBlocked {
+            bail!(
+                "VPN Sentinel Kill-Switch is active — outbound search blocked to prevent clearnet leak"
+            );
+        }
+        let started = Instant::now();
+        let proxy = self.settings.read().socks5_proxy_url.clone();
+        let bound = self.bound_interface.read().clone();
+        let client = self
+            .search_pool
+            .client_for(bound.as_deref(), proxy.as_deref(), 8)?;
+        let cap = limit.unwrap_or(80).clamp(10, 100);
+        let items = query_apibay_trending(&client, category, cap).await?;
+        let total_raw = items.len();
+        let ranked = deduplicate_and_rank_results(items, "seeders", 0);
+        Ok(SearchResponse {
+            query: String::new(),
+            category,
+            total_raw_hits: total_raw,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            cached: false,
+            provider_stats: vec![crate::search::ProviderSearchStat {
+                provider_id: "apibay".to_string(),
+                provider_name: "ApiBay Top 100".to_string(),
+                ok: true,
+                result_count: ranked.len(),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                error: None,
+            }],
+            items: ranked,
+            deep: false,
+            query_variants: Vec::new(),
+        })
     }
 
     pub async fn search_structured(&self, req: SearchQueryRequest) -> Result<SearchResponse> {
@@ -446,20 +526,13 @@ impl SlipstreamDaemon {
         };
         let bound = self.bound_interface.read().clone();
 
-        let enabled_fp = builtin
-            .iter()
-            .filter(|p| p.enabled)
-            .map(|p| p.id.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
-        let cache_key = format!(
-            "{}::{:?}::deep={}::{}::{}::{}",
-            req.query.trim().to_ascii_lowercase(),
-            req.category,
-            req.deep,
-            enabled_fp,
-            torznab.len(),
-            yamls.len()
+        let cache_key = self.compute_search_cache_key(
+            &req,
+            &builtin,
+            &torznab,
+            &yamls,
+            bound.as_deref(),
+            proxy.as_deref(),
         );
 
         let sort_by = req.sort_by.as_deref().unwrap_or("relevance");
@@ -469,29 +542,149 @@ impl SlipstreamDaemon {
             if ts.elapsed() < Duration::from_secs(60) {
                 let mut resp = cached_resp;
                 resp.cached = true;
-                resp.items = deduplicate_and_rank_results(resp.items, sort_by, min_seeders);
+                resp.items = filter_and_sort_cached_items(&resp.items, sort_by, min_seeders);
                 return Ok(resp);
+            }
+        }
+
+        // Singleflight: coalesce concurrent identical queries instead of hammering upstream twice.
+        let (is_leader, mut rx_or_tx) = {
+            let mut inflight = self.search_inflight.lock().await;
+            if let Some(tx) = inflight.get(&cache_key) {
+                (false, Err(tx.subscribe()))
+            } else {
+                let (tx, _rx) = tokio::sync::watch::channel(None);
+                let tx = Arc::new(tx);
+                inflight.insert(cache_key.clone(), tx.clone());
+                (true, Ok(tx))
+            }
+        };
+
+        if !is_leader {
+            if let Err(ref mut rx) = rx_or_tx {
+                while rx.borrow().is_none() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                if let Some(mut resp) = rx.borrow().clone() {
+                    resp.cached = true;
+                    resp.items = filter_and_sort_cached_items(&resp.items, sort_by, min_seeders);
+                    return Ok(resp);
+                }
             }
         }
 
         // Query un-filtered by min_seeders so the 60s cache serves instant filter adjustments
         let mut raw_req = req.clone();
         raw_req.min_seeders = Some(0);
-        let mut fresh =
-            search_all_sources(&builtin, &torznab, &yamls, &raw_req, bound, proxy).await;
+        let mut fresh = search_all_sources_with_pool(
+            &self.search_pool,
+            &builtin,
+            &torznab,
+            &yamls,
+            &raw_req,
+            bound,
+            proxy,
+        )
+        .await;
 
         if !fresh.items.is_empty() {
             let mut cache = self.search_cache.write();
-            if cache.len() >= 32 {
-                cache.clear();
+            if cache.len() >= 64 {
+                if let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                }
             }
-            cache.insert(cache_key, (Instant::now(), fresh.clone()));
+            cache.insert(cache_key.clone(), (Instant::now(), fresh.clone()));
         }
 
+        if let Ok(tx) = rx_or_tx {
+            let _ = tx.send(Some(fresh.clone()));
+        }
+        self.search_inflight.lock().await.remove(&cache_key);
+
         if min_seeders > 0 || sort_by != "relevance" {
-            fresh.items = deduplicate_and_rank_results(fresh.items, sort_by, min_seeders);
+            fresh.items = filter_and_sort_cached_items(&fresh.items, sort_by, min_seeders);
         }
         Ok(fresh)
+    }
+
+    pub async fn search_stream<F>(&self, req: SearchQueryRequest, mut emit: F) -> Result<()>
+    where
+        F: FnMut(SearchStreamEvent),
+    {
+        if *self.shield_status.read() == ShieldStatus::HaltedBlocked {
+            bail!(
+                "VPN Sentinel Kill-Switch is active — outbound search blocked to prevent clearnet leak"
+            );
+        }
+
+        let (builtin, torznab, yamls, proxy) = {
+            let s = self.settings.read();
+            let bp = reconcile_builtin_providers(&s.builtin_providers);
+            (
+                bp,
+                s.torznab_indexers.clone(),
+                s.cardigann_yamls.clone(),
+                s.socks5_proxy_url.clone(),
+            )
+        };
+        let bound = self.bound_interface.read().clone();
+        let cache_key = self.compute_search_cache_key(
+            &req,
+            &builtin,
+            &torznab,
+            &yamls,
+            bound.as_deref(),
+            proxy.as_deref(),
+        );
+        let sort_by = req.sort_by.as_deref().unwrap_or("relevance");
+        let min_seeders = req.min_seeders.unwrap_or(0);
+
+        if let Some((ts, cached_resp)) = self.search_cache.read().get(&cache_key).cloned() {
+            if ts.elapsed() < Duration::from_secs(60) {
+                let mut resp = cached_resp;
+                resp.cached = true;
+                resp.items = filter_and_sort_cached_items(&resp.items, sort_by, min_seeders);
+                emit(SearchStreamEvent::Done { response: resp });
+                return Ok(());
+            }
+        }
+
+        let mut raw_req = req.clone();
+        raw_req.min_seeders = Some(0);
+        let fresh = search_all_sources_stream(
+            &self.search_pool,
+            &builtin,
+            &torznab,
+            &yamls,
+            &raw_req,
+            bound,
+            proxy,
+            &mut emit,
+        )
+        .await;
+
+        if !fresh.items.is_empty() {
+            let mut cache = self.search_cache.write();
+            if cache.len() >= 64 {
+                if let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                }
+            }
+            cache.insert(cache_key, (Instant::now(), fresh));
+        }
+
+        Ok(())
     }
 
     pub async fn search(&self, query: &str) -> Vec<SearchResultItem> {
@@ -531,6 +724,7 @@ impl SlipstreamDaemon {
                     match self.engine.rebind_session(cfg).await {
                         Ok(()) => {
                             *self.bound_interface.write() = Some(iface.name);
+                            self.search_pool.clear_clients();
                             *self.shield_status.write() = if dns.tahoe_ranking_leak_detected {
                                 ShieldStatus::RebindingOrWarning
                             } else {
@@ -563,6 +757,7 @@ impl SlipstreamDaemon {
                         warn!("Session rebind (unlocked) failed: {e:#}");
                     }
                     *self.bound_interface.write() = None;
+                    self.search_pool.clear_clients();
                 }
             }
             Err(e) => {
@@ -772,10 +967,84 @@ impl SlipstreamDaemon {
     }
 }
 
+pub(crate) fn build_search_cache_key(
+    req: &SearchQueryRequest,
+    builtin: &[BuiltinProviderConfig],
+    torznab: &[TorznabIndexerConfig],
+    yamls: &[String],
+    bound: Option<&str>,
+    proxy: Option<&str>,
+) -> String {
+    let mut hasher = sha1_smol::Sha1::new();
+    for p in builtin.iter().filter(|p| p.enabled) {
+        hasher.update(b"B:");
+        hasher.update(p.id.as_bytes());
+    }
+    for idx in torznab.iter().filter(|i| i.enabled) {
+        hasher.update(b"T:");
+        hasher.update(idx.id.as_bytes());
+        hasher.update(idx.base_url.as_bytes());
+        hasher.update(idx.proxy_url.as_deref().unwrap_or_default().as_bytes());
+        for c in &idx.categories {
+            hasher.update(&c.to_le_bytes());
+        }
+    }
+    for y in yamls {
+        hasher.update(b"Y:");
+        hasher.update(y.as_bytes());
+    }
+    hasher.update(b"N:");
+    hasher.update(bound.unwrap_or_default().as_bytes());
+    hasher.update(b"|");
+    hasher.update(proxy.unwrap_or_default().as_bytes());
+    let fp = hasher.digest().to_string();
+    format!(
+        "{}::{:?}::deep={}::lim={:?}::{}",
+        req.query.trim().to_ascii_lowercase(),
+        req.category,
+        req.deep,
+        req.limit_per_provider,
+        fp
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::search::{SearchCategory, SearchQueryRequest};
+
+    #[test]
+    fn test_search_cache_key_changes_when_torznab_url_or_yaml_changes() {
+        let req = SearchQueryRequest {
+            query: "ubuntu".to_string(),
+            category: SearchCategory::Software,
+            ..Default::default()
+        };
+        let bp = default_builtin_providers();
+        let t1 = vec![TorznabIndexerConfig {
+            id: "1".to_string(),
+            name: "Prowlarr".to_string(),
+            base_url: "http://127.0.0.1:9696/1/api".to_string(),
+            api_key: "k1".to_string(),
+            enabled: true,
+            proxy_url: None,
+            categories: vec![],
+        }];
+        let t2 = vec![TorznabIndexerConfig {
+            id: "1".to_string(),
+            name: "Prowlarr".to_string(),
+            base_url: "http://127.0.0.1:9696/2/api".to_string(),
+            api_key: "k1".to_string(),
+            enabled: true,
+            proxy_url: None,
+            categories: vec![],
+        }];
+        let k1 = build_search_cache_key(&req, &bp, &t1, &["id: a".to_string()], None, None);
+        let k2 = build_search_cache_key(&req, &bp, &t2, &["id: a".to_string()], None, None);
+        let k3 = build_search_cache_key(&req, &bp, &t1, &["id: b".to_string()], None, None);
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+    }
 
     #[test]
     fn test_legacy_settings_json_upgrades_with_all_twelve_builtin_providers() {

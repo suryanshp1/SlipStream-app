@@ -19,6 +19,7 @@
     Check,
     ArrowUpRight,
     Eye,
+    Flame,
   } from 'lucide-svelte';
   import type {
     AppSettings,
@@ -57,6 +58,7 @@
     searchMinSeeders: number;
     searchQualityFilter: string;
     searchRefineText: string;
+    searchSourceFilter: string | null;
     autoGrabBest: boolean;
     deepSearch: boolean;
     searchLoading: boolean;
@@ -77,11 +79,12 @@
     torrentsByHash: Map<string, TorrentSummary>;
     searchInputEl: HTMLInputElement | null;
     onRunSearch: (overrideQuery?: string, overrideCategory?: SearchCategory) => void;
+    onBrowseTrending: () => void;
     onToggleDeepSearch: () => void;
     onToggleAutoGrab: () => void;
     onOpenSettings: () => void;
     onClearRecent: () => void;
-    onToggleProvider: (providerId: string) => void;
+    onSelectProviderChip: (providerId: string, providerName: string, forceToggle: boolean) => void;
     onQuickGrab: (item: SearchResultItem, streamImmediately: boolean) => void;
     onOpenIntake: (url: string) => void;
     onLaunchStream: (hash: string) => void;
@@ -98,6 +101,7 @@
     searchMinSeeders = $bindable(),
     searchQualityFilter = $bindable(),
     searchRefineText = $bindable(),
+    searchSourceFilter = $bindable(),
     autoGrabBest,
     deepSearch,
     searchLoading,
@@ -112,11 +116,12 @@
     torrentsByHash,
     searchInputEl = $bindable(),
     onRunSearch,
+    onBrowseTrending,
     onToggleDeepSearch,
     onToggleAutoGrab,
     onOpenSettings,
     onClearRecent,
-    onToggleProvider,
+    onSelectProviderChip,
     onQuickGrab,
     onOpenIntake,
     onLaunchStream,
@@ -124,8 +129,24 @@
     onJumpToQueue,
   }: Props = $props();
 
+  const ROW_HEIGHT = 64;
+  let resultsScrollTop = $state(0);
+  let resultsViewportHeight = $state(600);
+
+  let virtualSlice = $derived.by(() => {
+    const total = displayedSearchResults.length;
+    const startIdx = Math.max(0, Math.floor(resultsScrollTop / ROW_HEIGHT) - 5);
+    const visibleCount = Math.ceil(resultsViewportHeight / ROW_HEIGHT) + 12;
+    const endIdx = Math.min(total, startIdx + visibleCount);
+    return {
+      totalHeight: total * ROW_HEIGHT,
+      offsetY: startIdx * ROW_HEIGHT,
+      rows: displayedSearchResults.slice(startIdx, endIdx),
+    };
+  });
+
   function resultKey(item: SearchResultItem): string {
-    return (item.info_hash ?? item.download_url).toLowerCase();
+    return `${item.indexer_id}:${(item.info_hash ?? item.download_url).toLowerCase()}`;
   }
 
   function signalBars(score: number, suspicious: boolean): number {
@@ -164,6 +185,16 @@
         >
           <Zap size={13} strokeWidth={2} />
           <span>Auto-Grab {autoGrabBest ? 'ON' : 'OFF'}</span>
+        </button>
+        <button
+          type="button"
+          class="mode-pill"
+          onclick={onBrowseTrending}
+          disabled={searchLoading}
+          title="Load Top 100 trending swarms in the selected category"
+        >
+          <Flame size={13} strokeWidth={2} />
+          <span>Top 100</span>
         </button>
         <button class="btn btn-sm" onclick={onOpenSettings}>
           <SlidersHorizontal size={13} strokeWidth={1.9} />
@@ -253,15 +284,19 @@
         {#if settings?.builtin_providers}
           {#each settings.builtin_providers as prov}
             {@const stat = searchProviderStats.find((s) => s.provider_id === prov.id)}
+            {@const isFiltered = searchSourceFilter === prov.id}
             <button
               type="button"
               class="engine-chip mono"
               class:enabled={prov.enabled}
+              class:filtered={isFiltered}
               class:errored={prov.enabled && stat && !stat.ok}
               title={stat?.error
-                ? `${prov.name}: ${stat.error} (click to toggle)`
-                : `Click to ${prov.enabled ? 'disable' : 'enable'} ${prov.name}`}
-              onclick={() => onToggleProvider(prov.id)}
+                ? `${prov.name}: ${stat.error} (Click to filter · Alt-Click to ${prov.enabled ? 'disable' : 'enable'})`
+                : searchResults.length > 0
+                  ? `${prov.name} (Click to filter results · Alt-Click to ${prov.enabled ? 'disable' : 'enable'})`
+                  : `Click to ${prov.enabled ? 'disable' : 'enable'} ${prov.name}`}
+              onclick={(e) => onSelectProviderChip(prov.id, prov.name, e.altKey || e.shiftKey)}
             >
               <span
                 class="engine-dot"
@@ -277,13 +312,22 @@
             </button>
           {/each}
         {/if}
+        {#if searchSourceFilter}
+          <button
+            type="button"
+            class="recent-clear mono"
+            onclick={() => (searchSourceFilter = null)}
+          >
+            All Sources ×
+          </button>
+        {/if}
       </div>
 
       <div class="filter-controls">
         <input
           class="refine-input"
           type="text"
-          placeholder="Filter hits…"
+          placeholder='Filter: text, -excl, size:>1GB, source:nyaa…'
           bind:value={searchRefineText}
         />
 
@@ -322,7 +366,7 @@
   {#if searchMeta}
     <div class="search-summary-bar mono">
       <span>
-        <strong>{displayedSearchResults.length}</strong> unique swarms from {searchMeta.total_raw_hits} hits in {searchMeta.elapsed_ms} ms{searchMeta.deep ? ' · Deep' : ''}{(searchMeta.query_variants?.length ?? 0) > 1 ? ` · ${searchMeta.query_variants?.length} variants` : ''}{searchMeta.cached ? ' · Cached' : ''}
+        <strong>{displayedSearchResults.length}</strong> unique swarms from {searchMeta.total_raw_hits} hits in {searchMeta.elapsed_ms} ms{searchMeta.deep ? ' · Deep' : ''}{(searchMeta.query_variants?.length ?? 0) > 1 ? ` · ${searchMeta.query_variants?.length} variants` : ''}{searchMeta.cached ? ' · Cached' : ''}{searchLoading ? ' · Streaming…' : ''}
       </span>
       <span class="route-indicator">
         <span class="route-dot" class:vpn={telemetry.shield_status === 'locked_verified'}></span>
@@ -335,158 +379,175 @@
     </div>
   {/if}
 
-  <div class="search-results-scroll">
+  <div
+    class="search-results-scroll"
+    bind:clientHeight={resultsViewportHeight}
+    onscroll={(e) => {
+      resultsScrollTop = (e.currentTarget as HTMLElement).scrollTop;
+    }}
+  >
     {#if searchLoading && searchResults.length === 0}
       <div class="search-empty-state">
         <div class="radar-spinner"></div>
         <h3>Querying {enabledSearchEngineCount} indexes concurrently…</h3>
-        <p class="muted-note">Deduplicating BTIH info-hashes and scoring swarm health.</p>
+        <p class="muted-note">Streaming results as fast engines respond and verifying swarm health.</p>
       </div>
     {:else if displayedSearchResults.length > 0}
-      {#each displayedSearchResults as item (resultKey(item))}
-        {@const lowerHash = item.info_hash?.toLowerCase() ?? ''}
-        {@const liveTorrent = lowerHash ? torrentsByHash.get(lowerHash) : undefined}
-        {@const isGrabbing = Boolean(grabbingKeys[resultKey(item)])}
-        {@const bars = signalBars(item.health_score ?? 0, item.suspicious)}
-        {@const ageLabel = formatRelativeAge(item.created_unix, item.publish_date)}
-        <div class="search-result-row" class:in-queue={Boolean(liveTorrent)} class:is-suspicious={item.suspicious}>
-          <div
-            class="signal-meter"
-            class:high={bars === 4}
-            class:mid={bars === 3 || bars === 2}
-            class:low={bars <= 1}
-            title={item.suspicious
-              ? 'Flagged Suspicious Payload — inspect file tree before downloading'
-              : `Swarm Health ${item.health_score}/100 (${item.seeders} seeders / ${item.leechers} leechers)`}
-          >
-            <span class:lit={bars >= 1}></span>
-            <span class:lit={bars >= 2}></span>
-            <span class:lit={bars >= 3}></span>
-            <span class:lit={bars >= 4}></span>
-          </div>
-
-          <div class="row-main">
-            <div class="row-title-line">
-              <span class="row-title" title={item.title}>{item.title}</span>
-              {#if item.suspicious}
-                <span class="pill pill-red" title="High malware risk or spoofed double extension">
-                  <ShieldAlert size={11} /> Suspicious
-                </span>
-              {:else if item.verified}
-                <span class="pill pill-green" title="Verified / Trusted uploader or multi-engine corroborated">
-                  <Check size={11} /> Verified
-                </span>
-              {/if}
-              {#each item.quality_tags ?? [] as qt}
-                <span class="q-badge mono">{qt}</span>
-              {/each}
-            </div>
-
-            <div class="row-sub mono">
-              <span class="size-val">{formatBytes(item.size_bytes)}</span>
-              <span class="seed-val">▲ {item.seeders}</span>
-              <span class="leech-val">▼ {item.leechers}</span>
-              {#if ageLabel}
-                <span>{ageLabel}</span>
-              {/if}
-              {#if item.category}
-                <span class="cat-tag">{item.category}</span>
-              {/if}
-              <span
-                class="source-tag"
-                title={`Found on: ${(item.sources?.length ? item.sources : [item.indexer_name]).join(', ')}`}
+      <div class="search-virtual-spacer" style="height: {virtualSlice.totalHeight}px;">
+        <div class="search-virtual-window" style="transform: translateY({virtualSlice.offsetY}px);">
+          {#each virtualSlice.rows as item (resultKey(item))}
+            {@const lowerHash = item.info_hash?.toLowerCase() ?? ''}
+            {@const liveTorrent = lowerHash ? torrentsByHash.get(lowerHash) : undefined}
+            {@const isGrabbing = Boolean(grabbingKeys[resultKey(item)])}
+            {@const bars = signalBars(item.health_score ?? 0, item.suspicious)}
+            {@const ageLabel = formatRelativeAge(item.created_unix, item.publish_date)}
+            <div class="search-result-row" class:in-queue={Boolean(liveTorrent)} class:is-suspicious={item.suspicious}>
+              <div
+                class="signal-meter"
+                class:high={bars === 4}
+                class:mid={bars === 3 || bars === 2}
+                class:low={bars <= 1}
+                title={item.suspicious
+                  ? 'Flagged Suspicious Payload — inspect file tree before downloading'
+                  : `Swarm Health ${item.health_score}/100 (${item.seeders} seeders / ${item.leechers} leechers)`}
               >
-                {item.sources?.[0] ?? item.indexer_name}
-                {#if (item.sources?.length ?? 0) > 1}
-                  <strong>+{item.sources.length - 1}</strong>
-                {/if}
-              </span>
-            </div>
-          </div>
+                <span class:lit={bars >= 1}></span>
+                <span class:lit={bars >= 2}></span>
+                <span class:lit={bars >= 3}></span>
+                <span class:lit={bars >= 4}></span>
+              </div>
 
-          <div class="row-actions">
-            {#if liveTorrent}
-              <div class="inline-live-capsule mono">
-                <div class="capsule-top">
-                  <span class="capsule-state">{liveTorrent.state.toUpperCase()}</span>
-                  <span>{liveTorrent.progress_pct.toFixed(1)}%</span>
-                  {#if liveTorrent.download_speed_bps > 0}
-                    <span class="capsule-speed">↓ {formatSpeed(liveTorrent.download_speed_bps)}</span>
+              <div class="row-main">
+                <div class="row-title-line">
+                  <span class="row-title" title={item.title}>{item.title}</span>
+                  {#if item.suspicious}
+                    <span class="pill pill-red" title="High malware risk or spoofed double extension">
+                      <ShieldAlert size={11} /> Suspicious
+                    </span>
+                  {:else if item.verified}
+                    <span class="pill pill-green" title="Verified / Trusted uploader or multi-engine corroborated">
+                      <Check size={11} /> Verified
+                    </span>
                   {/if}
+                  {#each item.quality_tags ?? [] as qt}
+                    <span class="q-badge mono">{qt}</span>
+                  {/each}
                 </div>
-                <div class="capsule-bar">
-                  <div
-                    class="capsule-fill"
-                    class:seeding={liveTorrent.state === 'seeding'}
-                    style="width: {Math.min(100, liveTorrent.progress_pct)}%;"
-                  ></div>
+
+                <div class="row-sub mono">
+                  <span class="size-val">{formatBytes(item.size_bytes)}</span>
+                  <span class="seed-val">
+                    {item.swarm_stats_unknown && item.seeders === 0 ? '▲ ?' : `▲ ${item.seeders}`}
+                  </span>
+                  <span class="leech-val">
+                    {item.swarm_stats_unknown && item.leechers === 0 ? '▼ ?' : `▼ ${item.leechers}`}
+                  </span>
+                  {#if ageLabel}
+                    <span>{ageLabel}</span>
+                  {/if}
+                  {#if item.category}
+                    <span class="cat-tag">{item.category}</span>
+                  {/if}
+                  {#if item.uploader}
+                    <span class="cat-tag">@{item.uploader}</span>
+                  {/if}
+                  <span
+                    class="source-tag"
+                    title={`Found on: ${(item.sources?.length ? item.sources : [item.indexer_name]).join(', ')}`}
+                  >
+                    {item.sources?.[0] ?? item.indexer_name}
+                    {#if (item.sources?.length ?? 0) > 1}
+                      <strong>+{item.sources.length - 1}</strong>
+                    {/if}
+                  </span>
                 </div>
               </div>
-              <button
-                class="btn btn-emerald btn-sm"
-                title="Stream in IINA / VLC"
-                onclick={() => onLaunchStream(liveTorrent.info_hash)}
-              >
-                <Play size={12} strokeWidth={2.3} />
-                <span>Play</span>
-              </button>
-              <button
-                class="btn btn-icon btn-sm"
-                title={liveTorrent.state === 'paused' ? 'Resume transfer' : 'Pause transfer'}
-                onclick={() => onTogglePause(liveTorrent)}
-              >
-                {#if liveTorrent.state === 'paused'}
-                  <Play size={12} />
+
+              <div class="row-actions">
+                {#if liveTorrent}
+                  <div class="inline-live-capsule mono">
+                    <div class="capsule-top">
+                      <span class="capsule-state">{liveTorrent.state.toUpperCase()}</span>
+                      <span>{liveTorrent.progress_pct.toFixed(1)}%</span>
+                      {#if liveTorrent.download_speed_bps > 0}
+                        <span class="capsule-speed">↓ {formatSpeed(liveTorrent.download_speed_bps)}</span>
+                      {/if}
+                    </div>
+                    <div class="capsule-bar">
+                      <div
+                        class="capsule-fill"
+                        class:seeding={liveTorrent.state === 'seeding'}
+                        style="width: {Math.min(100, liveTorrent.progress_pct)}%;"
+                      ></div>
+                    </div>
+                  </div>
+                  <button
+                    class="btn btn-emerald btn-sm"
+                    title="Stream in IINA / VLC"
+                    onclick={() => onLaunchStream(liveTorrent.info_hash)}
+                  >
+                    <Play size={12} strokeWidth={2.3} />
+                    <span>Play</span>
+                  </button>
+                  <button
+                    class="btn btn-icon btn-sm"
+                    title={liveTorrent.state === 'paused' ? 'Resume transfer' : 'Pause transfer'}
+                    onclick={() => onTogglePause(liveTorrent)}
+                  >
+                    {#if liveTorrent.state === 'paused'}
+                      <Play size={12} />
+                    {:else}
+                      <Pause size={12} />
+                    {/if}
+                  </button>
+                  <button
+                    class="btn btn-sm"
+                    title="Jump to torrent in Transfers queue"
+                    onclick={() => onJumpToQueue(liveTorrent.info_hash)}
+                  >
+                    <span>Queue</span>
+                    <ArrowUpRight size={12} />
+                  </button>
+                {:else if item.suspicious}
+                  <button
+                    class="btn btn-danger btn-sm"
+                    onclick={() => onOpenIntake(preferredSearchSource(item))}
+                  >
+                    <ShieldAlert size={13} />
+                    <span>Inspect Payload</span>
+                  </button>
                 {:else}
-                  <Pause size={12} />
+                  <button
+                    class="btn btn-primary btn-sm"
+                    disabled={isGrabbing}
+                    title="Instant Download (stays in Search)"
+                    onclick={() => onQuickGrab(item, false)}
+                  >
+                    <ArrowDownToLine size={12} strokeWidth={2.2} />
+                    <span>{isGrabbing ? 'Queuing…' : 'Download'}</span>
+                  </button>
+                  <button
+                    class="btn btn-emerald btn-sm"
+                    disabled={isGrabbing}
+                    title="Sequential HTTP 206 Stream in IINA / VLC"
+                    onclick={() => onQuickGrab(item, true)}
+                  >
+                    <Play size={12} strokeWidth={2.3} />
+                    <span>Stream</span>
+                  </button>
+                  <button
+                    class="btn btn-icon btn-sm btn-ghost"
+                    title="Preview file tree & Malware Shield before downloading"
+                    onclick={() => onOpenIntake(preferredSearchSource(item))}
+                  >
+                    <Eye size={13} />
+                  </button>
                 {/if}
-              </button>
-              <button
-                class="btn btn-sm"
-                title="Jump to torrent in Transfers queue"
-                onclick={() => onJumpToQueue(liveTorrent.info_hash)}
-              >
-                <span>Queue</span>
-                <ArrowUpRight size={12} />
-              </button>
-            {:else if item.suspicious}
-              <button
-                class="btn btn-danger btn-sm"
-                onclick={() => onOpenIntake(preferredSearchSource(item))}
-              >
-                <ShieldAlert size={13} />
-                <span>Inspect Payload</span>
-              </button>
-            {:else}
-              <button
-                class="btn btn-primary btn-sm"
-                disabled={isGrabbing}
-                title="Instant Download (stays in Search)"
-                onclick={() => onQuickGrab(item, false)}
-              >
-                <ArrowDownToLine size={12} strokeWidth={2.2} />
-                <span>{isGrabbing ? 'Queuing…' : 'Download'}</span>
-              </button>
-              <button
-                class="btn btn-emerald btn-sm"
-                disabled={isGrabbing}
-                title="Sequential HTTP 206 Stream in IINA / VLC"
-                onclick={() => onQuickGrab(item, true)}
-              >
-                <Play size={12} strokeWidth={2.3} />
-                <span>Stream</span>
-              </button>
-              <button
-                class="btn btn-icon btn-sm btn-ghost"
-                title="Preview file tree & Malware Shield before downloading"
-                onclick={() => onOpenIntake(preferredSearchSource(item))}
-              >
-                <Eye size={13} />
-              </button>
-            {/if}
-          </div>
+              </div>
+            </div>
+          {/each}
         </div>
-      {/each}
+      </div>
     {:else if searchHasRun}
       <div class="search-empty-state">
         <div class="empty-icon-well">
@@ -532,9 +593,13 @@
         </div>
         <h3>Multi-engine torrent search</h3>
         <p class="muted-note">
-          Queries 12 public indexes plus your Torznab and Cardigann YAML indexers, or paste a <code class="mono">magnet:</code> URI directly.
+          Queries {enabledSearchEngineCount} public and custom Torznab/Cardigann indexes concurrently, or paste a <code class="mono">magnet:</code> URI directly.
         </p>
         <div class="starter-chips">
+          <button class="btn btn-sm btn-primary" onclick={onBrowseTrending}>
+            <Flame size={12} />
+            <span>Top 100 Trending</span>
+          </button>
           {#each STARTER_QUERIES as sq}
             <button class="btn btn-sm" onclick={() => onRunSearch(sq)}>{sq}</button>
           {/each}
@@ -802,6 +867,13 @@
     color: var(--text-secondary);
   }
 
+  .engine-chip.filtered {
+    border-color: var(--accent-cyan);
+    background: var(--accent-cyan-soft);
+    color: var(--accent-cyan);
+    opacity: 1;
+  }
+
   .engine-chip.errored {
     border-color: rgba(239, 68, 68, 0.32);
     color: var(--accent-crimson);
@@ -835,7 +907,7 @@
   }
 
   .refine-input {
-    width: 156px;
+    width: 240px;
     height: 26px;
     padding: 0 9px;
     border-radius: var(--radius-sm);
@@ -916,16 +988,29 @@
     flex: 1;
     overflow-y: auto;
     padding: 10px 14px 18px;
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
+    position: relative;
+  }
+
+  .search-virtual-spacer {
+    position: relative;
+    width: 100%;
+  }
+
+  .search-virtual-window {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
   }
 
   .search-result-row {
     display: flex;
     align-items: center;
     gap: 12px;
-    padding: 9px 12px;
+    height: 58px;
+    margin-bottom: 6px;
+    box-sizing: border-box;
+    padding: 8px 12px;
     border-radius: var(--radius-md);
     background: var(--bg-panel);
     border: 1px solid var(--border-subtle);
@@ -981,7 +1066,8 @@
     align-items: center;
     gap: 6px;
     min-width: 0;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    overflow: hidden;
   }
 
   .row-title {
@@ -991,7 +1077,7 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    max-width: 100%;
+    min-width: 0;
   }
 
   .q-badge {

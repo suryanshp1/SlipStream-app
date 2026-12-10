@@ -26,7 +26,10 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, NaiveDateTime};
+use dashmap::DashMap;
+use parking_lot::RwLock;
 use quick_xml::{events::Event, Reader};
+use rand::RngCore;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -161,6 +164,25 @@ pub struct SearchResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SearchStreamEvent {
+    Batch {
+        provider_stat: ProviderSearchStat,
+        provider_stats: Vec<ProviderSearchStat>,
+        items: Vec<SearchResultItem>,
+        total_raw_hits: usize,
+        elapsed_ms: u64,
+    },
+    SwarmEnriched {
+        items: Vec<SearchResultItem>,
+        elapsed_ms: u64,
+    },
+    Done {
+        response: SearchResponse,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TorznabIndexerConfig {
     pub id: String,
     pub name: String,
@@ -210,6 +232,13 @@ pub struct CardigannRowSelector {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CardigannFilter {
+    pub name: String,
+    #[serde(default)]
+    pub args: Option<serde_yaml::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CardigannFieldSelector {
     #[serde(default)]
     pub selector: Option<String>,
@@ -217,6 +246,10 @@ pub struct CardigannFieldSelector {
     pub attribute: Option<String>,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub remove: Option<String>,
+    #[serde(default)]
+    pub filters: Vec<CardigannFilter>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -248,6 +281,124 @@ pub struct SearchResultItem {
     /// 0..=100 title-vs-query relevance (token coverage + phrase bonus).
     #[serde(default)]
     pub relevance: u8,
+    /// True when the source feed omits live peer counts (e.g. RSS-only feeds prior to UDP scrape).
+    #[serde(default)]
+    pub swarm_stats_unknown: bool,
+    /// Optional uploader / release-group handle reported by upstream indexers (e.g. ApiBay `username`).
+    #[serde(default)]
+    pub uploader: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HttpPoolKey {
+    bound_interface: Option<String>,
+    proxy_url: Option<String>,
+    timeout_secs: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CircuitState {
+    consecutive_failures: u32,
+    open_until: Option<Instant>,
+    last_error: Option<String>,
+}
+
+/// Reusable connection-pooled HTTP client cache + per-provider circuit breaker.
+/// Eliminates cold DNS/TCP/TLS handshakes across searches while respecting VPN Sentinel binding.
+#[derive(Default)]
+pub struct SearchHttpPool {
+    clients: RwLock<Vec<(HttpPoolKey, reqwest::Client)>>,
+    breakers: DashMap<String, CircuitState>,
+}
+
+impl SearchHttpPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn client_for(
+        &self,
+        bound_interface: Option<&str>,
+        proxy_url: Option<&str>,
+        timeout_secs: u64,
+    ) -> Result<reqwest::Client> {
+        let key = HttpPoolKey {
+            bound_interface: bound_interface.map(str::to_string),
+            proxy_url: proxy_url.filter(|s| !s.trim().is_empty()).map(str::to_string),
+            timeout_secs,
+        };
+        {
+            let guard = self.clients.read();
+            if let Some((_, c)) = guard.iter().find(|(k, _)| *k == key) {
+                return Ok(c.clone());
+            }
+        }
+        let client = build_bound_http_client(
+            key.bound_interface.as_deref(),
+            key.proxy_url.as_deref(),
+            timeout_secs,
+        )?;
+        let mut guard = self.clients.write();
+        if let Some((_, c)) = guard.iter().find(|(k, _)| *k == key) {
+            return Ok(c.clone());
+        }
+        if guard.len() >= 8 {
+            guard.remove(0);
+        }
+        guard.push((key, client.clone()));
+        Ok(client)
+    }
+
+    /// Returns `Ok(())` if the provider may be queried, or `Err(cooldown_reason)` if its circuit is open.
+    pub fn allow_provider(&self, provider_id: &str) -> Result<(), String> {
+        let Some(state) = self.breakers.get(provider_id) else {
+            return Ok(());
+        };
+        if let Some(until) = state.open_until {
+            let now = Instant::now();
+            if now < until {
+                let rem = until.saturating_duration_since(now).as_secs().max(1);
+                return Err(format!(
+                    "Cooldown {}s ({})",
+                    rem,
+                    state.last_error.as_deref().unwrap_or("repeated failures")
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn record_outcome(&self, provider_id: &str, ok: bool, err: Option<&str>) {
+        let mut entry = self
+            .breakers
+            .entry(provider_id.to_string())
+            .or_insert(CircuitState {
+                consecutive_failures: 0,
+                open_until: None,
+                last_error: None,
+            });
+        if ok {
+            entry.consecutive_failures = 0;
+            entry.open_until = None;
+            entry.last_error = None;
+        } else {
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+            entry.last_error = err.map(str::to_string);
+            if entry.consecutive_failures >= 3 {
+                let shift = (entry.consecutive_failures - 3).min(3);
+                let cooldown_secs = (60u64 << shift).min(600);
+                entry.open_until = Some(Instant::now() + Duration::from_secs(cooldown_secs));
+            }
+        }
+    }
+
+    pub fn reset_provider(&self, provider_id: &str) {
+        self.breakers.remove(provider_id);
+    }
+
+    pub fn clear_clients(&self) {
+        self.clients.write().clear();
+    }
 }
 
 fn build_bound_http_client(
@@ -257,8 +408,9 @@ fn build_bound_http_client(
 ) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
-        .connect_timeout(Duration::from_secs(timeout_secs.clamp(3, 6)))
-        .pool_max_idle_per_host(8)
+        .connect_timeout(Duration::from_secs(timeout_secs.clamp(2, 5)))
+        .pool_max_idle_per_host(12)
+        .pool_idle_timeout(Duration::from_secs(90))
         .user_agent("Slipstream/1.0.0");
 
     if let Some(p) = proxy_url.filter(|s| !s.trim().is_empty()) {
@@ -443,6 +595,26 @@ pub fn compute_health_score(
         .clamp(1.0, 100.0) as u8
 }
 
+/// Extended health score that avoids penalizing feeds whose RSS/API omits peer counts.
+pub fn compute_health_score_ext(
+    seeders: u32,
+    leechers: u32,
+    source_count: usize,
+    verified: bool,
+    suspicious: bool,
+    swarm_stats_unknown: bool,
+) -> u8 {
+    if suspicious {
+        return 0;
+    }
+    if seeders == 0 && swarm_stats_unknown {
+        let base = if verified { 40u8 } else { 22u8 };
+        let corroboration = ((source_count.saturating_sub(1)) as u8 * 4).min(8);
+        return (base + corroboration).min(100);
+    }
+    compute_health_score(seeders, leechers, source_count, verified, suspicious)
+}
+
 static SIZE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(\d[\d,]*(?:\.\d+)?)\s*([kmgt]i?b|bytes?|b)?\b").unwrap()
 });
@@ -563,8 +735,10 @@ pub fn best_match_score(item: &SearchResultItem) -> f64 {
     item.relevance as f64 * 0.65 + item.health_score as f64 * 0.35
 }
 
-/// Sends a request and returns the body, retrying once (after 400 ms) on connect errors,
-/// HTTP 429 and 5xx. Anti-bot interstitials are reported as explicit, non-retried errors.
+const MAX_SEARCH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Sends a request and returns the body (capped at 4 MiB), retrying once (after 350 ms) on
+/// connect/timeout errors, HTTP 429, and 5xx. Anti-bot interstitials fail fast without retry.
 async fn fetch_text(rb: reqwest::RequestBuilder, label: &str) -> Result<String> {
     let mut attempt = 0u8;
     loop {
@@ -575,7 +749,17 @@ async fn fetch_text(rb: reqwest::RequestBuilder, label: &str) -> Result<String> 
             Ok(resp) => {
                 let st = resp.status();
                 if st.is_success() {
-                    let body = resp.text().await?;
+                    if resp
+                        .content_length()
+                        .is_some_and(|len| len as usize > MAX_SEARCH_RESPONSE_BYTES)
+                    {
+                        bail!("{label}: response exceeds 4 MiB safety cap");
+                    }
+                    let bytes = resp.bytes().await?;
+                    if bytes.len() > MAX_SEARCH_RESPONSE_BYTES {
+                        bail!("{label}: response exceeds 4 MiB safety cap");
+                    }
+                    let body = String::from_utf8_lossy(&bytes).into_owned();
                     if body.contains("<title>Just a moment...</title>") || body.contains("cf-chl-") {
                         bail!("{label} is behind an anti-bot challenge (unreachable from this network)");
                     }
@@ -587,15 +771,14 @@ async fn fetch_text(rb: reqwest::RequestBuilder, label: &str) -> Result<String> 
                     bail!("{label} HTTP {st}");
                 }
             }
-            Err(e) if e.is_connect() && !e.is_timeout() => anyhow!("{label}: {e}"),
-            Err(e) if e.is_timeout() => bail!("{label}: request timed out"),
+            Err(e) if e.is_connect() || e.is_timeout() => anyhow!("{label}: {e}"),
             Err(e) => bail!("{label}: {e}"),
         };
         if attempt >= 1 {
             return Err(retryable);
         }
         attempt += 1;
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
     }
 }
 
@@ -674,12 +857,13 @@ fn finalize_item(mut item: SearchResultItem) -> SearchResultItem {
             item.created_unix = parse_iso_or_rfc2822_unix(pd);
         }
     }
-    item.health_score = compute_health_score(
+    item.health_score = compute_health_score_ext(
         item.seeders,
         item.leechers,
         item.sources.len(),
         item.verified,
         item.suspicious,
+        item.swarm_stats_unknown,
     );
     item
 }
@@ -775,10 +959,7 @@ pub fn parse_knaben_json(body: &str) -> Result<Vec<SearchResultItem>> {
             sources: Vec::new(),
             verified: false,
             suspicious: virus_score >= 0.70,
-            health_score: 0,
-            quality_tags: Vec::new(),
-            created_unix: None,
-            relevance: 0,
+            ..Default::default()
         }));
     }
     Ok(out)
@@ -889,11 +1070,7 @@ pub fn parse_bitsearch_json(body: &str) -> Result<Vec<SearchResultItem>> {
             details_url: None,
             sources: Vec::new(),
             verified,
-            suspicious: false,
-            health_score: 0,
-            quality_tags: Vec::new(),
-            created_unix: None,
-            relevance: 0,
+            ..Default::default()
         }));
     }
     Ok(out)
@@ -989,14 +1166,14 @@ pub fn parse_torrents_csv_json(body: &str) -> Result<Vec<SearchResultItem>> {
             health_score: 0,
             quality_tags: Vec::new(),
             created_unix,
-            relevance: 0,
+            ..Default::default()
         }));
     }
     Ok(out)
 }
 
-/// Torrents-CSV serves 25 rows per call and paginates with an opaque `next` -> `after` cursor,
-/// so pages are walked sequentially (2 in normal mode, 8 in Deep Search).
+/// Torrents-CSV serves up to 100 rows per call and paginates with an opaque `next` -> `after` cursor.
+/// Normal mode fetches 1 wide batch (up to 80 rows); Deep Search walks up to 5 pages.
 pub async fn query_torrents_csv(
     client: &reqwest::Client,
     query: &str,
@@ -1004,12 +1181,17 @@ pub async fn query_torrents_csv(
 ) -> Result<Vec<SearchResultItem>> {
     let mut out = Vec::new();
     let mut after: Option<u64> = None;
-    for page in 0..plan.pages(2, 8) {
+    let batch_size = if plan.deep {
+        100
+    } else {
+        plan.cap.clamp(25, 100)
+    };
+    for page in 0..plan.pages(1, 5) {
         let mut url = url::Url::parse("https://torrents-csv.com/service/search")?;
         {
             let mut qp = url.query_pairs_mut();
             qp.append_pair("q", query);
-            qp.append_pair("size", "25");
+            qp.append_pair("size", &batch_size.to_string());
             if let Some(a) = after {
                 qp.append_pair("after", &a.to_string());
             }
@@ -1026,10 +1208,13 @@ pub async fn query_torrents_csv(
         let batch_len = batch.len();
         out.extend(batch);
         match next {
-            Some(n) if batch_len >= 25 && out.len() < plan.cap && Some(n) != after => after = Some(n),
+            Some(n) if batch_len >= batch_size && out.len() < plan.cap && Some(n) != after => {
+                after = Some(n)
+            }
             _ => break,
         }
     }
+    out.truncate(plan.cap);
     Ok(out)
 }
 
@@ -1080,6 +1265,12 @@ pub fn parse_apibay_json(body: &str) -> Result<Vec<SearchResultItem>> {
         let added_unix = json_val_to_u64(r.get("added"));
         let status = r.get("status").and_then(|v| v.as_str()).unwrap_or_default();
         let verified = matches!(status, "vip" | "trusted");
+        let uploader = r
+            .get("username")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "Anonymous")
+            .map(str::to_string);
 
         let boosted = build_boosted_magnet(&ih, &title, None);
         out.push(finalize_item(SearchResultItem {
@@ -1092,16 +1283,11 @@ pub fn parse_apibay_json(body: &str) -> Result<Vec<SearchResultItem>> {
             size_bytes,
             seeders,
             leechers,
-            publish_date: None,
             category: cat_label,
-            details_url: None,
-            sources: Vec::new(),
             verified,
-            suspicious: false,
-            health_score: 0,
-            quality_tags: Vec::new(),
             created_unix: (added_unix > 0).then_some(added_unix as i64),
-            relevance: 0,
+            uploader,
+            ..Default::default()
         }));
     }
     Ok(out)
@@ -1122,7 +1308,7 @@ pub async fn query_apibay(
             SearchCategory::Video => "200",
             SearchCategory::Software => "300",
             SearchCategory::Games => "400",
-            SearchCategory::Books => "601",
+            SearchCategory::Books => "600",
             SearchCategory::All | SearchCategory::Anime => "0",
         };
         if cat != "0" {
@@ -1133,6 +1319,27 @@ pub async fn query_apibay(
     let body = fetch_text(client.get(url), "ApiBay").await?;
     let mut items = parse_apibay_json(&body)?;
     items.truncate(plan.cap);
+    Ok(items)
+}
+
+/// Fetches Pirate Bay / ApiBay precompiled Top 100 feed for zero-query browsing.
+pub async fn query_apibay_trending(
+    client: &reqwest::Client,
+    category: SearchCategory,
+    cap: usize,
+) -> Result<Vec<SearchResultItem>> {
+    let suffix = match category {
+        SearchCategory::Audio => "100",
+        SearchCategory::Video => "200",
+        SearchCategory::Software => "300",
+        SearchCategory::Games => "400",
+        SearchCategory::Books => "600",
+        SearchCategory::All | SearchCategory::Anime => "recent",
+    };
+    let url = format!("https://apibay.org/precompiled/data_top100_{suffix}.json");
+    let body = fetch_text(client.get(url), "ApiBay Top100").await?;
+    let mut items = parse_apibay_json(&body)?;
+    items.truncate(cap);
     Ok(items)
 }
 
@@ -1222,11 +1429,7 @@ pub fn parse_nyaa_rss(xml: &str) -> Result<Vec<SearchResultItem>> {
                             details_url: (!guid.is_empty()).then(|| guid.clone()),
                             sources: Vec::new(),
                             verified: trusted,
-                            suspicious: false,
-                            health_score: 0,
-                            quality_tags: Vec::new(),
-                            created_unix: None,
-                            relevance: 0,
+                            ..Default::default()
                         }));
                     }
                 }
@@ -1363,11 +1566,7 @@ pub fn parse_archive_org_json(body: &str) -> Result<Vec<SearchResultItem>> {
             details_url,
             sources: Vec::new(),
             verified: true,
-            suspicious: false,
-            health_score: 0,
-            quality_tags: Vec::new(),
-            created_unix: None,
-            relevance: 0,
+            ..Default::default()
         }));
     }
     Ok(out)
@@ -1509,18 +1708,12 @@ pub fn parse_subsplease_json(body: &str) -> Result<Vec<SearchResultItem>> {
                 magnet_url: Some(boosted),
                 info_hash: Some(ih),
                 size_bytes,
-                seeders: 0,
-                leechers: 0,
                 publish_date: release_date.clone(),
                 category: Some("Anime".to_string()),
                 details_url: Some("https://subsplease.org/".to_string()),
-                sources: Vec::new(),
                 verified: true,
-                suspicious: false,
-                health_score: 0,
-                quality_tags: Vec::new(),
-                created_unix: None,
-                relevance: 0,
+                swarm_stats_unknown: true,
+                ..Default::default()
             }));
         }
     }
@@ -1646,18 +1839,12 @@ pub fn parse_tokyotosho_rss(xml: &str) -> Result<Vec<SearchResultItem>> {
                                 magnet_url: boosted_magnet,
                                 info_hash: norm_ih,
                                 size_bytes,
-                                seeders: 0,
-                                leechers: 0,
                                 publish_date: pub_date.take(),
                                 category: category.take(),
                                 details_url: (!guid.is_empty()).then(|| guid.clone()),
-                                sources: Vec::new(),
                                 verified,
-                                suspicious: false,
-                                health_score: 0,
-                                quality_tags: Vec::new(),
-                                created_unix: None,
-                                relevance: 0,
+                                swarm_stats_unknown: true,
+                                ..Default::default()
                             }));
                         }
                     }
@@ -1786,18 +1973,11 @@ pub fn parse_dmhy_rss(xml: &str) -> Result<Vec<SearchResultItem>> {
                             magnet_url: magnet,
                             info_hash: norm_ih,
                             size_bytes: enclosure_len,
-                            seeders: 0,
-                            leechers: 0,
                             publish_date: pub_date.take(),
                             category: category.take().or_else(|| Some("Anime".to_string())),
                             details_url: (!link.is_empty()).then(|| link.clone()),
-                            sources: Vec::new(),
-                            verified: false,
-                            suspicious: false,
-                            health_score: 0,
-                            quality_tags: Vec::new(),
-                            created_unix: None,
-                            relevance: 0,
+                            swarm_stats_unknown: true,
+                            ..Default::default()
                         }));
                     }
                 }
@@ -1913,21 +2093,12 @@ pub fn parse_acg_rip_rss(xml: &str) -> Result<Vec<SearchResultItem>> {
                             indexer_name: "ACG.RIP".to_string(),
                             title: title.clone(),
                             download_url: dl,
-                            magnet_url: None,
-                            info_hash: None,
                             size_bytes,
-                            seeders: 0,
-                            leechers: 0,
                             publish_date: pub_date.take(),
                             category: Some("Anime".to_string()),
                             details_url: (!link.is_empty()).then(|| link.clone()),
-                            sources: Vec::new(),
-                            verified: false,
-                            suspicious: false,
-                            health_score: 0,
-                            quality_tags: Vec::new(),
-                            created_unix: None,
-                            relevance: 0,
+                            swarm_stats_unknown: true,
+                            ..Default::default()
                         }));
                     }
                 }
@@ -2058,21 +2229,13 @@ pub fn parse_mikan_rss(xml: &str) -> Result<Vec<SearchResultItem>> {
                             indexer_name: "Mikan".to_string(),
                             title: title.clone(),
                             download_url: dl,
-                            magnet_url: None,
                             info_hash: norm_ih,
                             size_bytes,
-                            seeders: 0,
-                            leechers: 0,
                             publish_date: pub_date.take(),
                             category: Some("Anime".to_string()),
                             details_url: (!link.is_empty()).then(|| link.clone()),
-                            sources: Vec::new(),
-                            verified: false,
-                            suspicious: false,
-                            health_score: 0,
-                            quality_tags: Vec::new(),
-                            created_unix: None,
-                            relevance: 0,
+                            swarm_stats_unknown: true,
+                            ..Default::default()
                         }));
                     }
                 }
@@ -2183,18 +2346,12 @@ pub fn parse_fitgirl_rss(xml: &str) -> Result<Vec<SearchResultItem>> {
                                 magnet_url: Some(boosted),
                                 info_hash: Some(norm_ih),
                                 size_bytes,
-                                seeders: 0,
-                                leechers: 0,
                                 publish_date: pub_date.take(),
                                 category: Some("Games".to_string()),
                                 details_url: (!link.is_empty()).then(|| link.clone()),
-                                sources: Vec::new(),
                                 verified: true,
-                                suspicious: false,
-                                health_score: 0,
-                                quality_tags: Vec::new(),
-                                created_unix: None,
-                                relevance: 0,
+                                swarm_stats_unknown: true,
+                                ..Default::default()
                             }));
                         }
                     }
@@ -2276,16 +2433,37 @@ pub async fn query_torznab_indexer_with_plan(
     bound_interface: Option<&str>,
     global_proxy: Option<&str>,
 ) -> Result<Vec<SearchResultItem>> {
+    query_torznab_indexer_with_pool(
+        indexer,
+        query,
+        category,
+        plan,
+        bound_interface,
+        global_proxy,
+        None,
+    )
+    .await
+}
+
+pub async fn query_torznab_indexer_with_pool(
+    indexer: &TorznabIndexerConfig,
+    query: &str,
+    category: SearchCategory,
+    plan: FetchPlan,
+    bound_interface: Option<&str>,
+    global_proxy: Option<&str>,
+    pool: Option<&SearchHttpPool>,
+) -> Result<Vec<SearchResultItem>> {
     if !indexer.enabled {
         return Ok(Vec::new());
     }
 
     let timeout_secs = if plan.deep { 14 } else { 10 };
-    let client = build_bound_http_client(
-        bound_interface,
-        indexer.proxy_url.as_deref().or(global_proxy),
-        timeout_secs,
-    )?;
+    let proxy = indexer.proxy_url.as_deref().or(global_proxy);
+    let client = match pool {
+        Some(p) => p.client_for(bound_interface, proxy, timeout_secs)?,
+        None => build_bound_http_client(bound_interface, proxy, timeout_secs)?,
+    };
 
     let mut url = url::Url::parse(indexer.base_url.trim())
         .with_context(|| format!("Invalid Torznab URL for '{}'", indexer.name))?;
@@ -2464,13 +2642,7 @@ pub fn parse_torznab_xml(
                             } else {
                                 Some(comments.clone())
                             },
-                            sources: Vec::new(),
-                            verified: false,
-                            suspicious: false,
-                            health_score: 0,
-                            quality_tags: Vec::new(),
-                            created_unix: None,
-                            relevance: 0,
+                            ..Default::default()
                         }));
                     }
                 }
@@ -2541,29 +2713,59 @@ pub async fn evaluate_cardigann_yaml(
     bound_interface: Option<&str>,
     proxy_url: Option<&str>,
 ) -> Result<Vec<SearchResultItem>> {
+    evaluate_cardigann_yaml_with_pool(yaml_source, query, bound_interface, proxy_url, None).await
+}
+
+pub async fn evaluate_cardigann_yaml_with_pool(
+    yaml_source: &str,
+    query: &str,
+    bound_interface: Option<&str>,
+    proxy_url: Option<&str>,
+    pool: Option<&SearchHttpPool>,
+) -> Result<Vec<SearchResultItem>> {
     let def: CardigannYamlDefinition =
         serde_yaml::from_str(yaml_source).context("Invalid Cardigann YAML schema")?;
-    let base = def
-        .links
-        .first()
-        .context("Cardigann YAML missing 'links' base URL")?
-        .trim_end_matches('/');
+    if def.links.is_empty() {
+        bail!("Cardigann YAML missing 'links' base URL");
+    }
 
-    let client = build_bound_http_client(bound_interface, proxy_url, 10)?;
+    let client = match pool {
+        Some(p) => p.client_for(bound_interface, proxy_url, 10)?,
+        None => build_bound_http_client(bound_interface, proxy_url, 10)?,
+    };
     let mut results = Vec::new();
+    let mut last_err: Option<anyhow::Error> = None;
 
     for p in &def.search.paths {
         let path_rendered = p.path.replace("{{ .Keywords }}", &urlencoding::encode(query));
-        let mut url = url::Url::parse(&format!("{}/{}", base, path_rendered.trim_start_matches('/')))?;
-        if !def.search.inputs.is_empty() {
-            let mut qp = url.query_pairs_mut();
-            for (k, v) in &def.search.inputs {
-                let rendered = v.replace("{{ .Keywords }}", query);
-                qp.append_pair(k, &rendered);
+        let mut fetched: Option<(String, String)> = None;
+        for raw_base in &def.links {
+            let base = raw_base.trim().trim_end_matches('/');
+            if base.is_empty() {
+                continue;
+            }
+            let Ok(mut url) =
+                url::Url::parse(&format!("{}/{}", base, path_rendered.trim_start_matches('/')))
+            else {
+                continue;
+            };
+            if !def.search.inputs.is_empty() {
+                let mut qp = url.query_pairs_mut();
+                for (k, v) in &def.search.inputs {
+                    let rendered = v.replace("{{ .Keywords }}", query);
+                    qp.append_pair(k, &rendered);
+                }
+            }
+            match fetch_text(client.get(url), &def.name).await {
+                Ok(body) => {
+                    fetched = Some((base.to_string(), body));
+                    break;
+                }
+                Err(e) => last_err = Some(e),
             }
         }
 
-        let Ok(body) = fetch_text(client.get(url), &def.name).await else {
+        let Some((base, body)) = fetched else {
             continue;
         };
         let resp_kind = p
@@ -2577,10 +2779,15 @@ pub async fn evaluate_cardigann_yaml(
         } else if resp_kind == "xml" {
             results.extend(parse_torznab_xml(&body, &def.id, &def.name)?);
         } else {
-            results.extend(extract_cardigann_html(&def, base, &body));
+            results.extend(extract_cardigann_html(&def, &base, &body));
         }
     }
 
+    if results.is_empty() {
+        if let Some(e) = last_err {
+            return Err(e);
+        }
+    }
     Ok(results)
 }
 
@@ -2651,13 +2858,7 @@ fn extract_cardigann_json(
             publish_date: get_str("date"),
             category: get_str("category"),
             details_url: get_str("details"),
-            sources: Vec::new(),
-            verified: false,
-            suspicious: false,
-            health_score: 0,
-            quality_tags: Vec::new(),
-            created_unix: None,
-            relevance: 0,
+            ..Default::default()
         }));
     }
     Ok(out)
@@ -2675,11 +2876,177 @@ fn json_dot_lookup<'a>(val: &'a serde_json::Value, path: &str) -> Option<&'a ser
     Some(cur)
 }
 
-fn extract_cardigann_html(
+fn resolve_relative_url(base_url: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("magnet:")
+    {
+        trimmed.to_string()
+    } else {
+        format!("{}/{}", base_url.trim_end_matches('/'), trimmed.trim_start_matches('/'))
+    }
+}
+
+fn apply_cardigann_filters(mut val: String, filters: &[CardigannFilter]) -> String {
+    for f in filters {
+        match f.name.to_ascii_lowercase().as_str() {
+            "trim" => val = val.trim().to_string(),
+            "tolower" => val = val.to_lowercase(),
+            "toupper" => val = val.to_uppercase(),
+            "urldecode" => {
+                if let Ok(decoded) = urlencoding::decode(&val) {
+                    val = decoded.into_owned();
+                }
+            }
+            "prepend" => {
+                if let Some(s) = f.args.as_ref().and_then(|a| a.as_str()) {
+                    val = format!("{s}{val}");
+                }
+            }
+            "append" => {
+                if let Some(s) = f.args.as_ref().and_then(|a| a.as_str()) {
+                    val.push_str(s);
+                }
+            }
+            "replace" => {
+                if let Some(seq) = f.args.as_ref().and_then(|a| a.as_sequence()) {
+                    if seq.len() >= 2 {
+                        if let (Some(from), Some(to)) = (seq[0].as_str(), seq[1].as_str()) {
+                            val = val.replace(from, to);
+                        }
+                    }
+                }
+            }
+            "re_replace" => {
+                if let Some(seq) = f.args.as_ref().and_then(|a| a.as_sequence()) {
+                    if seq.len() >= 2 {
+                        if let (Some(pat), Some(repl)) = (seq[0].as_str(), seq[1].as_str()) {
+                            if let Ok(re) = Regex::new(pat) {
+                                val = re.replace_all(&val, repl).into_owned();
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    val
+}
+
+fn extract_cardigann_dom_field(
+    row: &scraper::ElementRef<'_>,
+    field: &CardigannFieldSelector,
+) -> Option<String> {
+    if field.selector.is_none() && field.attribute.is_none() {
+        return field
+            .text
+            .clone()
+            .map(|t| apply_cardigann_filters(t, &field.filters));
+    }
+
+    let target_el = match field.selector.as_deref().map(str::trim) {
+        None | Some("") | Some("self") => Some(*row),
+        Some(sel_str) => {
+            let sel = scraper::Selector::parse(sel_str).ok()?;
+            row.select(&sel).next()
+        }
+    };
+    let el = target_el?;
+
+    let raw = if let Some(ref attr) = field.attribute {
+        el.value().attr(attr).map(str::to_string)
+    } else {
+        let joined = el
+            .text()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        (!joined.is_empty()).then_some(joined)
+    }?;
+
+    let filtered = apply_cardigann_filters(raw, &field.filters);
+    let cleaned = filtered.trim().to_string();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+pub fn extract_cardigann_html(
     def: &CardigannYamlDefinition,
     base_url: &str,
     html: &str,
 ) -> Vec<SearchResultItem> {
+    if !def.search.fields.is_empty() {
+        if let Ok(row_sel) = scraper::Selector::parse(def.search.rows.selector.trim()) {
+            let doc = scraper::Html::parse_document(html);
+            let mut out = Vec::new();
+            for row in doc.select(&row_sel) {
+                let get_field = |name: &str| -> Option<String> {
+                    def.search
+                        .fields
+                        .get(name)
+                        .and_then(|f| extract_cardigann_dom_field(&row, f))
+                };
+
+                let title = get_field("title").unwrap_or_default();
+                let raw_ih = get_field("infohash");
+                let raw_magnet = get_field("magnet");
+                let raw_dl = get_field("download").map(|u| resolve_relative_url(base_url, &u));
+                let norm_ih = normalize_btih(
+                    raw_ih.as_deref(),
+                    raw_magnet.as_deref().or(raw_dl.as_deref()),
+                );
+                let magnet = norm_ih
+                    .as_ref()
+                    .map(|ih| build_boosted_magnet(ih, &title, raw_magnet.as_deref()))
+                    .or(raw_magnet);
+                let dl = magnet
+                    .clone()
+                    .or(raw_dl)
+                    .unwrap_or_default();
+                if title.is_empty() || dl.is_empty() {
+                    continue;
+                }
+
+                let size_bytes = get_field("size")
+                    .map(|s| {
+                        s.trim()
+                            .parse::<u64>()
+                            .unwrap_or_else(|_| parse_human_size_bytes(&s))
+                    })
+                    .unwrap_or(0);
+                let seeders_opt = get_field("seeders")
+                    .and_then(|s| s.replace(',', "").trim().parse::<u32>().ok());
+                let leechers = get_field("leechers")
+                    .and_then(|s| s.replace(',', "").trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                let details_url = get_field("details").map(|u| resolve_relative_url(base_url, &u));
+
+                out.push(finalize_item(SearchResultItem {
+                    indexer_id: def.id.clone(),
+                    indexer_name: def.name.clone(),
+                    title,
+                    download_url: dl,
+                    magnet_url: magnet,
+                    info_hash: norm_ih,
+                    size_bytes,
+                    seeders: seeders_opt.unwrap_or(0),
+                    leechers,
+                    publish_date: get_field("date"),
+                    category: get_field("category"),
+                    details_url,
+                    swarm_stats_unknown: seeders_opt.is_none(),
+                    ..Default::default()
+                }));
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+
+    // Legacy fallback when minimal YAML omits structured `fields` or uses non-CSS row selectors
     let tr_re = Regex::new(r"(?is)<tr[^>]*>(.*?)</tr>").unwrap();
     let magnet_re = Regex::new(r#"(?i)href=["'](magnet:\?xt=urn:btih:[^"']+)["']"#).unwrap();
     let torrent_re = Regex::new(r#"(?i)href=["']([^"']+\.torrent[^"']*)["']"#).unwrap();
@@ -2689,14 +3056,9 @@ fn extract_cardigann_html(
     for cap in tr_re.captures_iter(html) {
         let row_html = &cap[1];
         let magnet = magnet_re.captures(row_html).map(|c| c[1].to_string());
-        let torrent_href = torrent_re.captures(row_html).map(|c| {
-            let raw = &c[1];
-            if raw.starts_with("http") {
-                raw.to_string()
-            } else {
-                format!("{}/{}", base_url, raw.trim_start_matches('/'))
-            }
-        });
+        let torrent_href = torrent_re
+            .captures(row_html)
+            .map(|c| resolve_relative_url(base_url, &c[1]));
 
         let Some(dl) = magnet.clone().or(torrent_href) else {
             continue;
@@ -2716,20 +3078,8 @@ fn extract_cardigann_html(
             title: plain.chars().take(160).collect(),
             download_url: dl,
             magnet_url: magnet,
-            info_hash: None,
-            size_bytes: 0,
-            seeders: 0,
-            leechers: 0,
-            publish_date: None,
-            category: None,
-            details_url: None,
-            sources: Vec::new(),
-            verified: false,
-            suspicious: false,
-            health_score: 0,
-            quality_tags: Vec::new(),
-            created_unix: None,
-            relevance: 0,
+            swarm_stats_unknown: true,
+            ..Default::default()
         }));
     }
     out
@@ -2739,77 +3089,124 @@ fn extract_cardigann_html(
 // Cross-Engine BTIH Deduplicator, Corroboration Merger & Multi-Sort Engine
 // ============================================================================
 
+/// Maps an item's upstream origin to a canonical tracker family so meta-index mirrors
+/// (e.g. `Knaben • TPB` + `ApiBay`) do not falsely trigger multi-engine verification.
+fn canonical_origin_family(item: &SearchResultItem) -> String {
+    if item.indexer_id == "knaben" {
+        let lower = item.indexer_name.to_ascii_lowercase();
+        if lower.contains("tpb") || lower.contains("pirate") {
+            return "tpb".to_string();
+        }
+        if let Some((_, sub)) = item.indexer_name.split_once('•') {
+            let s = sub.trim().to_ascii_lowercase();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    if item.indexer_id == "apibay" {
+        return "tpb".to_string();
+    }
+    item.indexer_id.clone()
+}
+
+fn merge_search_item(dst: &mut SearchResultItem, item: SearchResultItem, origin_set: &mut HashSet<String>) {
+    origin_set.insert(canonical_origin_family(&item));
+    for src in item.sources {
+        if !dst.sources.contains(&src) {
+            dst.sources.push(src);
+        }
+    }
+    if item.seeders > dst.seeders {
+        dst.seeders = item.seeders;
+    }
+    if item.leechers > dst.leechers {
+        dst.leechers = item.leechers;
+    }
+    dst.swarm_stats_unknown = dst.swarm_stats_unknown && item.swarm_stats_unknown;
+    if dst.size_bytes == 0 && item.size_bytes > 0 {
+        dst.size_bytes = item.size_bytes;
+    }
+    if (dst.title.len() < 32 || dst.title.ends_with("...")) && item.title.len() > dst.title.len() {
+        dst.title = item.title;
+        dst.quality_tags = extract_quality_tags(&dst.title);
+    }
+    if item.relevance > dst.relevance {
+        dst.relevance = item.relevance;
+    }
+    if dst.category.is_none() {
+        dst.category = item.category;
+    }
+    if dst.details_url.is_none() {
+        dst.details_url = item.details_url;
+    }
+    if dst.created_unix.is_none() {
+        dst.created_unix = item.created_unix;
+    }
+    if dst.publish_date.is_none() {
+        dst.publish_date = item.publish_date;
+    }
+    if dst.uploader.is_none() {
+        dst.uploader = item.uploader;
+    }
+    dst.verified = dst.verified || item.verified || origin_set.len() >= 2;
+    dst.suspicious = dst.suspicious || item.suspicious;
+    dst.health_score = compute_health_score_ext(
+        dst.seeders,
+        dst.leechers,
+        dst.sources.len(),
+        dst.verified,
+        dst.suspicious,
+        dst.swarm_stats_unknown,
+    );
+}
+
 pub fn deduplicate_and_rank_results(
     raw_items: Vec<SearchResultItem>,
     sort_by: &str,
     min_seeders: u32,
 ) -> Vec<SearchResultItem> {
     let mut by_hash: HashMap<String, usize> = HashMap::new();
+    let mut by_title_size: HashMap<(String, u64), usize> = HashMap::new();
     let mut merged: Vec<SearchResultItem> = Vec::with_capacity(raw_items.len());
-    let mut provider_ids_by_idx: Vec<HashSet<String>> = Vec::with_capacity(raw_items.len());
+    let mut origin_sets_by_idx: Vec<HashSet<String>> = Vec::with_capacity(raw_items.len());
 
     for item in raw_items {
         let item = finalize_item(item);
         if let Some(ref ih) = item.info_hash {
             if let Some(&existing_idx) = by_hash.get(ih) {
-                let dst = &mut merged[existing_idx];
-                provider_ids_by_idx[existing_idx].insert(item.indexer_id.clone());
-                for src in item.sources {
-                    if !dst.sources.contains(&src) {
-                        dst.sources.push(src);
-                    }
-                }
-                if item.seeders > dst.seeders {
-                    dst.seeders = item.seeders;
-                }
-                if item.leechers > dst.leechers {
-                    dst.leechers = item.leechers;
-                }
-                if dst.size_bytes == 0 && item.size_bytes > 0 {
-                    dst.size_bytes = item.size_bytes;
-                }
-                if item.title.len() > dst.title.len() && dst.title.len() < 24 {
-                    dst.title = item.title;
-                    dst.quality_tags = extract_quality_tags(&dst.title);
-                }
-                if item.relevance > dst.relevance {
-                    dst.relevance = item.relevance;
-                }
-                if dst.category.is_none() {
-                    dst.category = item.category;
-                }
-                if dst.details_url.is_none() {
-                    dst.details_url = item.details_url;
-                }
-                if dst.created_unix.is_none() {
-                    dst.created_unix = item.created_unix;
-                }
-                if dst.publish_date.is_none() {
-                    dst.publish_date = item.publish_date;
-                }
-                dst.verified = dst.verified
-                    || item.verified
-                    || provider_ids_by_idx[existing_idx].len() >= 2;
-                dst.suspicious = dst.suspicious || item.suspicious;
-                dst.health_score = compute_health_score(
-                    dst.seeders,
-                    dst.leechers,
-                    dst.sources.len(),
-                    dst.verified,
-                    dst.suspicious,
+                merge_search_item(
+                    &mut merged[existing_idx],
+                    item,
+                    &mut origin_sets_by_idx[existing_idx],
                 );
                 continue;
             }
             let idx = merged.len();
             by_hash.insert(ih.clone(), idx);
-            let mut pid_set = HashSet::new();
-            pid_set.insert(item.indexer_id.clone());
-            provider_ids_by_idx.push(pid_set);
+            let mut origins = HashSet::new();
+            origins.insert(canonical_origin_family(&item));
+            origin_sets_by_idx.push(origins);
             merged.push(item);
         } else {
-            let mut pid_set = HashSet::new();
-            pid_set.insert(item.indexer_id.clone());
-            provider_ids_by_idx.push(pid_set);
+            let folded = fold_search_text(&item.title);
+            let mb_bucket = item.size_bytes / 1_048_576;
+            let key = (folded, mb_bucket);
+            if item.size_bytes > 0 && !key.0.is_empty() {
+                if let Some(&existing_idx) = by_title_size.get(&key) {
+                    merge_search_item(
+                        &mut merged[existing_idx],
+                        item,
+                        &mut origin_sets_by_idx[existing_idx],
+                    );
+                    continue;
+                }
+                let idx = merged.len();
+                by_title_size.insert(key, idx);
+            }
+            let mut origins = HashSet::new();
+            origins.insert(canonical_origin_family(&item));
+            origin_sets_by_idx.push(origins);
             merged.push(item);
         }
     }
@@ -2820,6 +3217,25 @@ pub fn deduplicate_and_rank_results(
 
     sort_search_items(&mut merged, sort_by);
     merged
+}
+
+/// Fast path for cache hits: filters already-deduplicated items without re-running `finalize_item`.
+pub fn filter_and_sort_cached_items(
+    items: &[SearchResultItem],
+    sort_by: &str,
+    min_seeders: u32,
+) -> Vec<SearchResultItem> {
+    let mut out: Vec<SearchResultItem> = if min_seeders > 0 {
+        items
+            .iter()
+            .filter(|i| i.seeders >= min_seeders)
+            .cloned()
+            .collect()
+    } else {
+        items.to_vec()
+    };
+    sort_search_items(&mut out, sort_by);
+    out
 }
 
 pub fn sort_search_items(items: &mut [SearchResultItem], sort_by: &str) {
@@ -2867,27 +3283,29 @@ pub fn sort_search_items(items: &mut [SearchResultItem], sort_by: &str) {
     }
 }
 
-async fn run_fanout_pass(
+#[allow(clippy::too_many_arguments)]
+fn spawn_fanout_tasks(
+    set: &mut tokio::task::JoinSet<(ProviderSearchStat, Vec<SearchResultItem>)>,
+    pool: &std::sync::Arc<SearchHttpPool>,
     builtin_providers: &[BuiltinProviderConfig],
     torznab_indexers: &[TorznabIndexerConfig],
     cardigann_yamls: &[String],
     query: &str,
     category: SearchCategory,
     plan: FetchPlan,
-    bound_interface: Option<String>,
-    global_proxy: Option<String>,
-) -> (Vec<ProviderSearchStat>, Vec<SearchResultItem>) {
+    bound_interface: Option<&str>,
+    global_proxy: Option<&str>,
+) {
     let builtin_timeout = Duration::from_secs(if plan.deep { 12 } else { 6 });
     let custom_timeout = Duration::from_secs(if plan.deep { 14 } else { 8 });
-    let mut handles: Vec<tokio::task::JoinHandle<(ProviderSearchStat, Vec<SearchResultItem>)>> =
-        Vec::new();
 
-    let shared_client = build_bound_http_client(
-        bound_interface.as_deref(),
-        global_proxy.as_deref(),
-        if plan.deep { 11 } else { 6 },
-    )
-    .ok();
+    let shared_client = pool
+        .client_for(
+            bound_interface,
+            global_proxy,
+            if plan.deep { 11 } else { 6 },
+        )
+        .ok();
 
     for provider in builtin_providers
         .iter()
@@ -2896,8 +3314,22 @@ async fn run_fanout_pass(
     {
         let q = query.to_string();
         let client_opt = shared_client.clone();
-        handles.push(tokio::spawn(async move {
+        let pool_ref = pool.clone();
+        set.spawn(async move {
             let t0 = Instant::now();
+            if let Err(cooldown_msg) = pool_ref.allow_provider(&provider.id) {
+                return (
+                    ProviderSearchStat {
+                        provider_id: provider.id,
+                        provider_name: provider.name,
+                        ok: false,
+                        result_count: 0,
+                        elapsed_ms: 0,
+                        error: Some(cooldown_msg),
+                    },
+                    Vec::new(),
+                );
+            }
             let Some(client) = client_opt else {
                 return (
                     ProviderSearchStat {
@@ -2931,162 +3363,439 @@ async fn run_fanout_pass(
             };
 
             match tokio::time::timeout(builtin_timeout, fut).await {
-                Ok(Ok(items)) => (
-                    ProviderSearchStat {
-                        provider_id: provider.id,
-                        provider_name: provider.name,
-                        ok: true,
-                        result_count: items.len(),
-                        elapsed_ms: t0.elapsed().as_millis() as u64,
-                        error: None,
-                    },
-                    items,
-                ),
-                Ok(Err(e)) => (
-                    ProviderSearchStat {
-                        provider_id: provider.id,
-                        provider_name: provider.name,
-                        ok: false,
-                        result_count: 0,
-                        elapsed_ms: t0.elapsed().as_millis() as u64,
-                        error: Some(e.to_string()),
-                    },
-                    Vec::new(),
-                ),
-                Err(_) => (
-                    ProviderSearchStat {
-                        provider_id: provider.id,
-                        provider_name: provider.name,
-                        ok: false,
-                        result_count: 0,
-                        elapsed_ms: t0.elapsed().as_millis() as u64,
-                        error: Some(format!("Timed out ({}s)", builtin_timeout.as_secs())),
-                    },
-                    Vec::new(),
-                ),
+                Ok(Ok(items)) => {
+                    pool_ref.record_outcome(&provider.id, true, None);
+                    (
+                        ProviderSearchStat {
+                            provider_id: provider.id,
+                            provider_name: provider.name,
+                            ok: true,
+                            result_count: items.len(),
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                            error: None,
+                        },
+                        items,
+                    )
+                }
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    pool_ref.record_outcome(&provider.id, false, Some(&msg));
+                    (
+                        ProviderSearchStat {
+                            provider_id: provider.id,
+                            provider_name: provider.name,
+                            ok: false,
+                            result_count: 0,
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                            error: Some(msg),
+                        },
+                        Vec::new(),
+                    )
+                }
+                Err(_) => {
+                    let msg = format!("Timed out ({}s)", builtin_timeout.as_secs());
+                    pool_ref.record_outcome(&provider.id, false, Some(&msg));
+                    (
+                        ProviderSearchStat {
+                            provider_id: provider.id,
+                            provider_name: provider.name,
+                            ok: false,
+                            result_count: 0,
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                            error: Some(msg),
+                        },
+                        Vec::new(),
+                    )
+                }
             }
-        }));
+        });
     }
 
     for idx in torznab_indexers.iter().filter(|i| i.enabled).cloned() {
         let q = query.to_string();
-        let bi = bound_interface.clone();
-        let gp = global_proxy.clone();
-        handles.push(tokio::spawn(async move {
+        let bi = bound_interface.map(str::to_string);
+        let gp = global_proxy.map(str::to_string);
+        let pool_ref = pool.clone();
+        set.spawn(async move {
             let t0 = Instant::now();
+            if let Err(cooldown_msg) = pool_ref.allow_provider(&idx.id) {
+                return (
+                    ProviderSearchStat {
+                        provider_id: idx.id,
+                        provider_name: idx.name,
+                        ok: false,
+                        result_count: 0,
+                        elapsed_ms: 0,
+                        error: Some(cooldown_msg),
+                    },
+                    Vec::new(),
+                );
+            }
             match tokio::time::timeout(
                 custom_timeout,
-                query_torznab_indexer_with_plan(
+                query_torznab_indexer_with_pool(
                     &idx,
                     &q,
                     category,
                     plan,
                     bi.as_deref(),
                     gp.as_deref(),
+                    Some(pool_ref.as_ref()),
                 ),
             )
             .await
             {
-                Ok(Ok(items)) => (
-                    ProviderSearchStat {
-                        provider_id: idx.id,
-                        provider_name: idx.name,
-                        ok: true,
-                        result_count: items.len(),
-                        elapsed_ms: t0.elapsed().as_millis() as u64,
-                        error: None,
-                    },
-                    items,
-                ),
-                Ok(Err(e)) => (
-                    ProviderSearchStat {
-                        provider_id: idx.id,
-                        provider_name: idx.name,
-                        ok: false,
-                        result_count: 0,
-                        elapsed_ms: t0.elapsed().as_millis() as u64,
-                        error: Some(e.to_string()),
-                    },
-                    Vec::new(),
-                ),
-                Err(_) => (
-                    ProviderSearchStat {
-                        provider_id: idx.id,
-                        provider_name: idx.name,
-                        ok: false,
-                        result_count: 0,
-                        elapsed_ms: t0.elapsed().as_millis() as u64,
-                        error: Some(format!("Timed out ({}s)", custom_timeout.as_secs())),
-                    },
-                    Vec::new(),
-                ),
+                Ok(Ok(items)) => {
+                    pool_ref.record_outcome(&idx.id, true, None);
+                    (
+                        ProviderSearchStat {
+                            provider_id: idx.id,
+                            provider_name: idx.name,
+                            ok: true,
+                            result_count: items.len(),
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                            error: None,
+                        },
+                        items,
+                    )
+                }
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    pool_ref.record_outcome(&idx.id, false, Some(&msg));
+                    (
+                        ProviderSearchStat {
+                            provider_id: idx.id,
+                            provider_name: idx.name,
+                            ok: false,
+                            result_count: 0,
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                            error: Some(msg),
+                        },
+                        Vec::new(),
+                    )
+                }
+                Err(_) => {
+                    let msg = format!("Timed out ({}s)", custom_timeout.as_secs());
+                    pool_ref.record_outcome(&idx.id, false, Some(&msg));
+                    (
+                        ProviderSearchStat {
+                            provider_id: idx.id,
+                            provider_name: idx.name,
+                            ok: false,
+                            result_count: 0,
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                            error: Some(msg),
+                        },
+                        Vec::new(),
+                    )
+                }
             }
-        }));
+        });
     }
 
     for (i, yaml) in cardigann_yamls.iter().cloned().enumerate() {
         let q = query.to_string();
-        let bi = bound_interface.clone();
-        let gp = global_proxy.clone();
-        handles.push(tokio::spawn(async move {
+        let bi = bound_interface.map(str::to_string);
+        let gp = global_proxy.map(str::to_string);
+        let pool_ref = pool.clone();
+        set.spawn(async move {
             let t0 = Instant::now();
             let pid = format!("cardigann_{}", i + 1);
             let pname = format!("Cardigann #{}", i + 1);
+            if let Err(cooldown_msg) = pool_ref.allow_provider(&pid) {
+                return (
+                    ProviderSearchStat {
+                        provider_id: pid,
+                        provider_name: pname,
+                        ok: false,
+                        result_count: 0,
+                        elapsed_ms: 0,
+                        error: Some(cooldown_msg),
+                    },
+                    Vec::new(),
+                );
+            }
             match tokio::time::timeout(
                 custom_timeout,
-                evaluate_cardigann_yaml(&yaml, &q, bi.as_deref(), gp.as_deref()),
+                evaluate_cardigann_yaml_with_pool(
+                    &yaml,
+                    &q,
+                    bi.as_deref(),
+                    gp.as_deref(),
+                    Some(pool_ref.as_ref()),
+                ),
             )
             .await
             {
-                Ok(Ok(items)) => (
-                    ProviderSearchStat {
-                        provider_id: pid,
-                        provider_name: items
-                            .first()
-                            .map(|x| x.indexer_name.clone())
-                            .unwrap_or(pname),
-                        ok: true,
-                        result_count: items.len(),
-                        elapsed_ms: t0.elapsed().as_millis() as u64,
-                        error: None,
-                    },
-                    items,
-                ),
-                Ok(Err(e)) => (
-                    ProviderSearchStat {
-                        provider_id: pid,
-                        provider_name: pname,
-                        ok: false,
-                        result_count: 0,
-                        elapsed_ms: t0.elapsed().as_millis() as u64,
-                        error: Some(e.to_string()),
-                    },
-                    Vec::new(),
-                ),
-                Err(_) => (
-                    ProviderSearchStat {
-                        provider_id: pid,
-                        provider_name: pname,
-                        ok: false,
-                        result_count: 0,
-                        elapsed_ms: t0.elapsed().as_millis() as u64,
-                        error: Some(format!("Timed out ({}s)", custom_timeout.as_secs())),
-                    },
-                    Vec::new(),
-                ),
+                Ok(Ok(items)) => {
+                    pool_ref.record_outcome(&pid, true, None);
+                    (
+                        ProviderSearchStat {
+                            provider_id: pid,
+                            provider_name: items
+                                .first()
+                                .map(|x| x.indexer_name.clone())
+                                .unwrap_or(pname),
+                            ok: true,
+                            result_count: items.len(),
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                            error: None,
+                        },
+                        items,
+                    )
+                }
+                Ok(Err(e)) => {
+                    let msg = e.to_string();
+                    pool_ref.record_outcome(&pid, false, Some(&msg));
+                    (
+                        ProviderSearchStat {
+                            provider_id: pid,
+                            provider_name: pname,
+                            ok: false,
+                            result_count: 0,
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                            error: Some(msg),
+                        },
+                        Vec::new(),
+                    )
+                }
+                Err(_) => {
+                    let msg = format!("Timed out ({}s)", custom_timeout.as_secs());
+                    pool_ref.record_outcome(&pid, false, Some(&msg));
+                    (
+                        ProviderSearchStat {
+                            provider_id: pid,
+                            provider_name: pname,
+                            ok: false,
+                            result_count: 0,
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                            error: Some(msg),
+                        },
+                        Vec::new(),
+                    )
+                }
             }
-        }));
+        });
     }
+}
 
+async fn run_fanout_pass(
+    pool: &std::sync::Arc<SearchHttpPool>,
+    builtin_providers: &[BuiltinProviderConfig],
+    torznab_indexers: &[TorznabIndexerConfig],
+    cardigann_yamls: &[String],
+    query: &str,
+    category: SearchCategory,
+    plan: FetchPlan,
+    bound_interface: Option<String>,
+    global_proxy: Option<String>,
+) -> (Vec<ProviderSearchStat>, Vec<SearchResultItem>) {
+    let mut set = tokio::task::JoinSet::new();
+    spawn_fanout_tasks(
+        &mut set,
+        pool,
+        builtin_providers,
+        torznab_indexers,
+        cardigann_yamls,
+        query,
+        category,
+        plan,
+        bound_interface.as_deref(),
+        global_proxy.as_deref(),
+    );
     let mut raw_items = Vec::new();
-    let mut provider_stats = Vec::with_capacity(handles.len());
-    for h in handles {
-        if let Ok((stat, items)) = h.await {
+    let mut provider_stats = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok((stat, items)) = res {
             provider_stats.push(stat);
             raw_items.extend(items);
         }
     }
     (provider_stats, raw_items)
+}
+
+// ============================================================================
+// BEP-15 UDP Tracker Swarm Scrape (Zero-Leak Interface Bound, <=74 hashes/pkt)
+// ============================================================================
+
+const BEP15_PROTOCOL_ID: u64 = 0x417_2710_1980;
+const BEP15_MAX_SCRAPE_HASHES: usize = 74;
+const SCRAPE_UDP_TRACKERS: &[&str] = &[
+    "tracker.opentrackr.org:1337",
+    "open.stealth.si:80",
+];
+
+pub fn encode_bep15_connect(tx_id: u32) -> [u8; 16] {
+    let mut buf = [0u8; 16];
+    buf[0..8].copy_from_slice(&BEP15_PROTOCOL_ID.to_be_bytes());
+    buf[8..12].copy_from_slice(&0u32.to_be_bytes());
+    buf[12..16].copy_from_slice(&tx_id.to_be_bytes());
+    buf
+}
+
+pub fn parse_bep15_connect(buf: &[u8], expected_tx: u32) -> Result<u64> {
+    if buf.len() < 16 {
+        bail!("BEP-15 connect response truncated ({} bytes)", buf.len());
+    }
+    let action = u32::from_be_bytes(buf[0..4].try_into().unwrap());
+    let tx_id = u32::from_be_bytes(buf[4..8].try_into().unwrap());
+    if action != 0 || tx_id != expected_tx {
+        bail!("BEP-15 connect mismatch (action={action}, tx={tx_id})");
+    }
+    Ok(u64::from_be_bytes(buf[8..16].try_into().unwrap()))
+}
+
+pub fn encode_bep15_scrape(conn_id: u64, tx_id: u32, hashes: &[[u8; 20]]) -> Vec<u8> {
+    let take = hashes.len().min(BEP15_MAX_SCRAPE_HASHES);
+    let mut buf = Vec::with_capacity(16 + take * 20);
+    buf.extend_from_slice(&conn_id.to_be_bytes());
+    buf.extend_from_slice(&2u32.to_be_bytes());
+    buf.extend_from_slice(&tx_id.to_be_bytes());
+    for h in hashes.iter().take(take) {
+        buf.extend_from_slice(h);
+    }
+    buf
+}
+
+pub fn parse_bep15_scrape(
+    buf: &[u8],
+    expected_tx: u32,
+    hashes: &[[u8; 20]],
+) -> Result<HashMap<[u8; 20], (u32, u32)>> {
+    if buf.len() < 8 {
+        bail!("BEP-15 scrape response truncated ({} bytes)", buf.len());
+    }
+    let action = u32::from_be_bytes(buf[0..4].try_into().unwrap());
+    let tx_id = u32::from_be_bytes(buf[4..8].try_into().unwrap());
+    if action != 2 || tx_id != expected_tx {
+        bail!("BEP-15 scrape mismatch (action={action}, tx={tx_id})");
+    }
+    let records = &buf[8..];
+    let count = (records.len() / 12).min(hashes.len());
+    let mut out = HashMap::with_capacity(count);
+    for (idx, chunk) in records.chunks_exact(12).take(count).enumerate() {
+        let seeders = u32::from_be_bytes(chunk[0..4].try_into().unwrap());
+        let leechers = u32::from_be_bytes(chunk[8..12].try_into().unwrap());
+        out.insert(hashes[idx], (seeders, leechers));
+    }
+    Ok(out)
+}
+
+async fn scrape_single_udp_tracker(
+    host_port: &str,
+    hashes: &[[u8; 20]],
+    bound_interface: Option<&str>,
+) -> Result<HashMap<[u8; 20], (u32, u32)>> {
+    let addr = tokio::net::lookup_host(host_port)
+        .await?
+        .next()
+        .ok_or_else(|| anyhow!("No DNS address for UDP tracker {host_port}"))?;
+    let sock = slipstream_net::create_bound_udp_socket(addr.is_ipv6(), bound_interface)?;
+    sock.connect(addr).await?;
+
+    let tx_connect = rand::rng().next_u32();
+    let req_connect = encode_bep15_connect(tx_connect);
+    sock.send(&req_connect).await?;
+    let mut resp = [0u8; 2048];
+    let n = sock.recv(&mut resp).await?;
+    let conn_id = parse_bep15_connect(&resp[..n], tx_connect)?;
+
+    let tx_scrape = rand::rng().next_u32();
+    let req_scrape = encode_bep15_scrape(conn_id, tx_scrape, hashes);
+    sock.send(&req_scrape).await?;
+    let n2 = sock.recv(&mut resp).await?;
+    parse_bep15_scrape(&resp[..n2], tx_scrape, hashes)
+}
+
+/// Enriches unknown/zero-seeder items in place via bounded BEP-15 UDP tracker scrape.
+/// Disabled automatically when `has_proxy` is true so raw UDP never bypasses a SOCKS5 proxy.
+pub async fn enrich_swarm_counts_bep15(
+    items: &mut [SearchResultItem],
+    bound_interface: Option<&str>,
+    has_proxy: bool,
+) -> Vec<(String, u32, u32, u8)> {
+    if has_proxy || items.is_empty() {
+        return Vec::new();
+    }
+
+    let mut candidates: Vec<(u8, String, [u8; 20])> = Vec::new();
+    let mut seen_hashes: HashSet<String> = HashSet::new();
+    for it in items.iter() {
+        if !(it.swarm_stats_unknown || it.seeders == 0) {
+            continue;
+        }
+        let Some(ref ih_hex) = it.info_hash else {
+            continue;
+        };
+        if !seen_hashes.insert(ih_hex.clone()) {
+            continue;
+        }
+        let Ok(raw) = hex::decode(ih_hex) else {
+            continue;
+        };
+        if let Ok(arr) = <[u8; 20]>::try_from(raw.as_slice()) {
+            candidates.push((it.relevance, ih_hex.clone(), arr));
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.truncate(BEP15_MAX_SCRAPE_HASHES);
+    let bin_hashes: Vec<[u8; 20]> = candidates.iter().map(|c| c.2).collect();
+
+    let scrape_fut = futures::future::join_all(
+        SCRAPE_UDP_TRACKERS
+            .iter()
+            .map(|t| scrape_single_udp_tracker(t, &bin_hashes, bound_interface)),
+    );
+
+    let Ok(tracker_results) = tokio::time::timeout(Duration::from_millis(1100), scrape_fut).await
+    else {
+        return Vec::new();
+    };
+
+    let mut merged: HashMap<String, (u32, u32)> = HashMap::new();
+    for res in tracker_results.into_iter().flatten() {
+        for (hash_bytes, (s, l)) in res {
+            let hex_h = hex::encode(hash_bytes);
+            merged
+                .entry(hex_h)
+                .and_modify(|e| {
+                    e.0 = e.0.max(s);
+                    e.1 = e.1.max(l);
+                })
+                .or_insert((s, l));
+        }
+    }
+    if merged.is_empty() {
+        return Vec::new();
+    }
+
+    let mut updates = Vec::new();
+    for it in items.iter_mut() {
+        let Some(ref ih) = it.info_hash else {
+            continue;
+        };
+        if let Some(&(s, l)) = merged.get(ih) {
+            if s > 0 || l > 0 || it.swarm_stats_unknown {
+                it.seeders = it.seeders.max(s);
+                it.leechers = it.leechers.max(l);
+                it.swarm_stats_unknown = false;
+                it.health_score = compute_health_score_ext(
+                    it.seeders,
+                    it.leechers,
+                    it.sources.len(),
+                    it.verified,
+                    it.suspicious,
+                    false,
+                );
+                updates.push((ih.clone(), it.seeders, it.leechers, it.health_score));
+            }
+        }
+    }
+    updates
 }
 
 fn merge_provider_stats(dst: &mut Vec<ProviderSearchStat>, extra: Vec<ProviderSearchStat>) {
@@ -3108,6 +3817,252 @@ fn merge_provider_stats(dst: &mut Vec<ProviderSearchStat>, extra: Vec<ProviderSe
 
 /// Full concurrent meta-search fan-out across enabled built-in free providers, Torznab endpoints, and Cardigann YAMLs.
 pub async fn search_all_sources(
+    builtin_providers: &[BuiltinProviderConfig],
+    torznab_indexers: &[TorznabIndexerConfig],
+    cardigann_yamls: &[String],
+    req: &SearchQueryRequest,
+    bound_interface: Option<String>,
+    global_proxy: Option<String>,
+) -> SearchResponse {
+    let pool = std::sync::Arc::new(SearchHttpPool::new());
+    search_all_sources_with_pool(
+        &pool,
+        builtin_providers,
+        torznab_indexers,
+        cardigann_yamls,
+        req,
+        bound_interface,
+        global_proxy,
+    )
+    .await
+}
+
+/// Progressive streaming meta-search fan-out: emits `SearchStreamEvent::Batch` as each
+/// engine completes, `SearchStreamEvent::SwarmEnriched` if BEP-15 UDP scrape resolves unknown
+/// swarms, and returns the final `SearchResponse`.
+#[allow(clippy::too_many_arguments)]
+pub async fn search_all_sources_stream<F>(
+    pool: &std::sync::Arc<SearchHttpPool>,
+    builtin_providers: &[BuiltinProviderConfig],
+    torznab_indexers: &[TorznabIndexerConfig],
+    cardigann_yamls: &[String],
+    req: &SearchQueryRequest,
+    bound_interface: Option<String>,
+    global_proxy: Option<String>,
+    mut emit: F,
+) -> SearchResponse
+where
+    F: FnMut(SearchStreamEvent),
+{
+    let started = Instant::now();
+    let query_trimmed = req.query.trim().to_string();
+    let category = req.category;
+    let default_cap = if req.deep { 250 } else { 80 };
+    let cap = req.limit_per_provider.unwrap_or(default_cap).clamp(10, 300);
+    let plan = FetchPlan { deep: req.deep, cap };
+    let sort_by = req.sort_by.as_deref().unwrap_or("relevance");
+    let min_seeders = req.min_seeders.unwrap_or(0);
+
+    if query_trimmed.is_empty() {
+        let resp = SearchResponse {
+            query: query_trimmed,
+            category,
+            total_raw_hits: 0,
+            elapsed_ms: 0,
+            cached: false,
+            items: Vec::new(),
+            provider_stats: Vec::new(),
+            deep: req.deep,
+            query_variants: Vec::new(),
+        };
+        emit(SearchStreamEvent::Done {
+            response: resp.clone(),
+        });
+        return resp;
+    }
+
+    let direct_btih = detect_direct_btih(&query_trimmed);
+    let direct_dn = if query_trimmed.to_ascii_lowercase().starts_with("magnet:") {
+        extract_magnet_param(&query_trimmed, "dn")
+    } else {
+        None
+    };
+
+    let candidate_variants = if let Some(ref ih) = direct_btih {
+        let mut v = vec![ih.clone()];
+        if let Some(ref dn) = direct_dn {
+            let folded = fold_search_text(dn);
+            if !folded.is_empty() && folded != *ih {
+                v.push(folded);
+            }
+        }
+        v
+    } else {
+        build_query_variants(&query_trimmed)
+    };
+
+    let relevance_query = direct_dn.as_deref().unwrap_or(&query_trimmed);
+    let mut executed_variants = Vec::new();
+    let mut provider_stats = Vec::new();
+    let mut raw_items = Vec::new();
+
+    let mut score_and_emit = |stat: ProviderSearchStat,
+                              mut batch: Vec<SearchResultItem>,
+                              provider_stats: &mut Vec<ProviderSearchStat>,
+                              raw_items: &mut Vec<SearchResultItem>| {
+        for item in &mut batch {
+            if direct_btih.as_deref().is_some()
+                && item.info_hash.as_deref() == direct_btih.as_deref()
+            {
+                item.relevance = 100;
+            } else {
+                item.relevance = compute_relevance(relevance_query, &item.title);
+            }
+        }
+        let had_items = !batch.is_empty();
+        merge_provider_stats(provider_stats, vec![stat.clone()]);
+        raw_items.extend(batch);
+        if had_items || !stat.ok {
+            let ranked = deduplicate_and_rank_results(raw_items.clone(), sort_by, min_seeders);
+            emit(SearchStreamEvent::Batch {
+                provider_stat: stat,
+                provider_stats: provider_stats.clone(),
+                items: ranked,
+                total_raw_hits: raw_items.len(),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+    };
+
+    let mut set = tokio::task::JoinSet::new();
+    if req.deep && candidate_variants.len() > 1 {
+        for vq in &candidate_variants {
+            executed_variants.push(vq.clone());
+            spawn_fanout_tasks(
+                &mut set,
+                pool,
+                builtin_providers,
+                torznab_indexers,
+                cardigann_yamls,
+                vq,
+                category,
+                plan,
+                bound_interface.as_deref(),
+                global_proxy.as_deref(),
+            );
+        }
+    } else {
+        let primary = &candidate_variants[0];
+        executed_variants.push(primary.clone());
+        spawn_fanout_tasks(
+            &mut set,
+            pool,
+            builtin_providers,
+            torznab_indexers,
+            cardigann_yamls,
+            primary,
+            category,
+            plan,
+            bound_interface.as_deref(),
+            global_proxy.as_deref(),
+        );
+    }
+
+    while let Some(res) = set.join_next().await {
+        if let Ok((stat, batch)) = res {
+            score_and_emit(stat, batch, &mut provider_stats, &mut raw_items);
+        }
+    }
+
+    if !(req.deep && candidate_variants.len() > 1)
+        && raw_items.is_empty()
+        && candidate_variants.len() > 1
+    {
+        let fallback = &candidate_variants[1];
+        executed_variants.push(fallback.clone());
+        let mut fb_set = tokio::task::JoinSet::new();
+        spawn_fanout_tasks(
+            &mut fb_set,
+            pool,
+            builtin_providers,
+            torznab_indexers,
+            cardigann_yamls,
+            fallback,
+            category,
+            plan,
+            bound_interface.as_deref(),
+            global_proxy.as_deref(),
+        );
+        while let Some(res) = fb_set.join_next().await {
+            if let Ok((stat, batch)) = res {
+                score_and_emit(stat, batch, &mut provider_stats, &mut raw_items);
+            }
+        }
+    }
+
+    if let Some(ref ih) = direct_btih {
+        let has_exact = raw_items
+            .iter()
+            .any(|it| it.info_hash.as_deref() == Some(ih.as_str()));
+        if !has_exact {
+            let title = direct_dn
+                .clone()
+                .unwrap_or_else(|| format!("Direct InfoHash {}", &ih[..12]));
+            let existing = query_trimmed
+                .to_ascii_lowercase()
+                .starts_with("magnet:")
+                .then_some(query_trimmed.as_str());
+            let boosted = build_boosted_magnet(ih, &title, existing);
+            raw_items.push(finalize_item(SearchResultItem {
+                indexer_id: "direct_btih".to_string(),
+                indexer_name: "Direct Magnet / InfoHash".to_string(),
+                title,
+                download_url: boosted.clone(),
+                magnet_url: Some(boosted),
+                info_hash: Some(ih.clone()),
+                size_bytes: extract_magnet_param(&query_trimmed, "xl")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0),
+                relevance: 100,
+                ..Default::default()
+            }));
+        }
+    }
+
+    let has_proxy = global_proxy
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty());
+    let updates =
+        enrich_swarm_counts_bep15(&mut raw_items, bound_interface.as_deref(), has_proxy).await;
+
+    let total_raw_hits = raw_items.len();
+    let items = deduplicate_and_rank_results(raw_items, sort_by, min_seeders);
+    if !updates.is_empty() {
+        emit(SearchStreamEvent::SwarmEnriched {
+            items: items.clone(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+
+    let resp = SearchResponse {
+        query: query_trimmed,
+        category,
+        total_raw_hits,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        cached: false,
+        items,
+        provider_stats,
+        deep: req.deep,
+        query_variants: executed_variants,
+    };
+    emit(SearchStreamEvent::Done {
+        response: resp.clone(),
+    });
+    resp
+}
+
+pub async fn search_all_sources_with_pool(
+    pool: &std::sync::Arc<SearchHttpPool>,
     builtin_providers: &[BuiltinProviderConfig],
     torznab_indexers: &[TorznabIndexerConfig],
     cardigann_yamls: &[String],
@@ -3166,6 +4121,7 @@ pub async fn search_all_sources(
         executed_variants.extend(candidate_variants.clone());
         let passes = futures::future::join_all(candidate_variants.iter().map(|vq| {
             run_fanout_pass(
+                pool,
                 builtin_providers,
                 torznab_indexers,
                 cardigann_yamls,
@@ -3185,6 +4141,7 @@ pub async fn search_all_sources(
         let primary = &candidate_variants[0];
         executed_variants.push(primary.clone());
         let (stats, items) = run_fanout_pass(
+            pool,
             builtin_providers,
             torznab_indexers,
             cardigann_yamls,
@@ -3203,14 +4160,15 @@ pub async fn search_all_sources(
             let fallback = &candidate_variants[1];
             executed_variants.push(fallback.clone());
             let (fb_stats, fb_items) = run_fanout_pass(
+                pool,
                 builtin_providers,
                 torznab_indexers,
                 cardigann_yamls,
                 fallback,
                 category,
                 plan,
-                bound_interface,
-                global_proxy,
+                bound_interface.clone(),
+                global_proxy.clone(),
             )
             .await;
             merge_provider_stats(&mut provider_stats, fb_stats);
@@ -3242,18 +4200,8 @@ pub async fn search_all_sources(
                 size_bytes: extract_magnet_param(&query_trimmed, "xl")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0),
-                seeders: 0,
-                leechers: 0,
-                publish_date: None,
-                category: None,
-                details_url: None,
-                sources: Vec::new(),
-                verified: false,
-                suspicious: false,
-                health_score: 0,
-                quality_tags: Vec::new(),
-                created_unix: None,
                 relevance: 100,
+                ..Default::default()
             }));
         }
     }
@@ -3268,6 +4216,11 @@ pub async fn search_all_sources(
             item.relevance = compute_relevance(relevance_query, &item.title);
         }
     }
+
+    let has_proxy = global_proxy
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty());
+    let _ = enrich_swarm_counts_bep15(&mut raw_items, bound_interface.as_deref(), has_proxy).await;
 
     let total_raw_hits = raw_items.len();
     let items = deduplicate_and_rank_results(raw_items, sort_by, min_seeders);
@@ -3759,6 +4712,163 @@ search:
             .download_url
             .contains("tr=udp%3A%2F%2Ftracker.opentrackr.org"));
         assert!(deduped[0].health_score >= 70);
+    }
+
+    #[test]
+    fn test_http_pool_circuit_breaker_opens_and_resets() {
+        let pool = SearchHttpPool::new();
+        assert!(pool.allow_provider("apibay").is_ok());
+
+        pool.record_outcome("apibay", false, Some("HTTP 503"));
+        pool.record_outcome("apibay", false, Some("HTTP 503"));
+        assert!(pool.allow_provider("apibay").is_ok());
+
+        pool.record_outcome("apibay", false, Some("HTTP 503"));
+        let err = pool.allow_provider("apibay").unwrap_err();
+        assert!(err.contains("Cooldown"));
+
+        pool.reset_provider("apibay");
+        assert!(pool.allow_provider("apibay").is_ok());
+    }
+
+    #[test]
+    fn test_bep15_connect_and_scrape_packet_roundtrip() {
+        let tx = 0x1234_5678;
+        let conn_pkt = encode_bep15_connect(tx);
+        assert_eq!(conn_pkt.len(), 16);
+
+        let mut conn_resp = Vec::new();
+        conn_resp.extend_from_slice(&0u32.to_be_bytes());
+        conn_resp.extend_from_slice(&tx.to_be_bytes());
+        conn_resp.extend_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_be_bytes());
+        let conn_id = parse_bep15_connect(&conn_resp, tx).unwrap();
+        assert_eq!(conn_id, 0xDEAD_BEEF_CAFE_BABE);
+
+        let h1 = [0xAAu8; 20];
+        let h2 = [0xBBu8; 20];
+        let scrape_req = encode_bep15_scrape(conn_id, tx + 1, &[h1, h2]);
+        assert_eq!(scrape_req.len(), 16 + 40);
+
+        let mut scrape_resp = Vec::new();
+        scrape_resp.extend_from_slice(&2u32.to_be_bytes());
+        scrape_resp.extend_from_slice(&(tx + 1).to_be_bytes());
+        scrape_resp.extend_from_slice(&150u32.to_be_bytes()); // h1 seeders
+        scrape_resp.extend_from_slice(&400u32.to_be_bytes()); // h1 completed
+        scrape_resp.extend_from_slice(&22u32.to_be_bytes()); // h1 leechers
+        scrape_resp.extend_from_slice(&45u32.to_be_bytes()); // h2 seeders
+        scrape_resp.extend_from_slice(&90u32.to_be_bytes()); // h2 completed
+        scrape_resp.extend_from_slice(&5u32.to_be_bytes()); // h2 leechers
+
+        let parsed = parse_bep15_scrape(&scrape_resp, tx + 1, &[h1, h2]).unwrap();
+        assert_eq!(parsed.get(&h1), Some(&(150, 22)));
+        assert_eq!(parsed.get(&h2), Some(&(45, 5)));
+    }
+
+    #[test]
+    fn test_cardigann_css_html_extractor_with_filters_and_seeders() {
+        let yaml = r#"
+id: sample-html
+name: Sample HTML Index
+links:
+  - https://example.org
+search:
+  paths:
+    - path: /search
+  rows:
+    selector: table.results tbody tr
+  fields:
+    title:
+      selector: td.name a.title
+      filters:
+        - name: trim
+        - name: replace
+          args: ["[HOT]", ""]
+    download:
+      selector: td.dl a.torrent
+      attribute: href
+    magnet:
+      selector: td.dl a.mag
+      attribute: href
+    size:
+      selector: td.size
+    seeders:
+      selector: td.seeds
+    leechers:
+      selector: td.leeches
+"#;
+        let def: CardigannYamlDefinition = serde_yaml::from_str(yaml).unwrap();
+        let html = r#"
+        <table class="results"><tbody>
+          <tr>
+            <td class="name"><a class="title">  Ubuntu 26.04 ARM64 [HOT]  </a></td>
+            <td class="dl">
+              <a class="torrent" href="/dl/ubuntu.torrent">DL</a>
+              <a class="mag" href="magnet:?xt=urn:btih:2E5D3184BCAB91FEED65ADCC97C7C19B8C46DF51">Mag</a>
+            </td>
+            <td class="size">3.5 GiB</td>
+            <td class="seeds">1,240</td>
+            <td class="leeches">35</td>
+          </tr>
+        </tbody></table>"#;
+        let items = extract_cardigann_html(&def, "https://example.org", html);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Ubuntu 26.04 ARM64");
+        assert_eq!(items[0].seeders, 1240);
+        assert_eq!(items[0].leechers, 35);
+        assert_eq!(items[0].size_bytes, 3_758_096_384);
+        assert!(!items[0].swarm_stats_unknown);
+        assert_eq!(
+            items[0].info_hash.as_deref(),
+            Some("2e5d3184bcab91feed65adcc97c7c19b8c46df51")
+        );
+    }
+
+    #[test]
+    fn test_canonical_origin_family_prevents_tpb_mirror_false_verification_and_dedups_hashless() {
+        let knaben_tpb = parse_knaben_json(
+            r#"{"hits":[{"title":"Debian 13 ISO","hash":"2E5D3184BCAB91FEED65ADCC97C7C19B8C46DF51","bytes":1000000,"seeders":50,"peers":5,"tracker":"TPB"}]}"#,
+        )
+        .unwrap();
+        let apibay_tpb = parse_apibay_json(
+            r#"[{"id":"1","name":"Debian 13 ISO","info_hash":"2e5d3184bcab91feed65adcc97c7c19b8c46df51","seeders":"60","leechers":"4","size":"1000000","status":"member","username":"linuxiso"}]"#,
+        )
+        .unwrap();
+        assert_eq!(apibay_tpb[0].uploader.as_deref(), Some("linuxiso"));
+
+        let mut combined = Vec::new();
+        combined.extend(knaben_tpb);
+        combined.extend(apibay_tpb);
+        let deduped = deduplicate_and_rank_results(combined, "seeders", 0);
+        assert_eq!(deduped.len(), 1);
+        assert!(
+            !deduped[0].verified,
+            "Knaben TPB mirror + ApiBay must not falsely self-corroborate as verified"
+        );
+
+        // Hash-less items with identical folded title & MB size bucket deduplicate cleanly
+        let h1 = finalize_item(SearchResultItem {
+            indexer_id: "acg_rip".to_string(),
+            indexer_name: "ACG.RIP".to_string(),
+            title: "[Sub] Frieren - 01 (1080p)".to_string(),
+            download_url: "https://acg.rip/t/1.torrent".to_string(),
+            size_bytes: 1_500 * 1_048_576,
+            swarm_stats_unknown: true,
+            ..Default::default()
+        });
+        let h2 = finalize_item(SearchResultItem {
+            indexer_id: "cardigann_1".to_string(),
+            indexer_name: "MirrorRSS".to_string(),
+            title: "Sub Frieren 01 1080p".to_string(),
+            download_url: "https://mirror.example/1.torrent".to_string(),
+            size_bytes: 1_500 * 1_048_576,
+            seeders: 120,
+            ..Default::default()
+        });
+        let merged_hl = deduplicate_and_rank_results(vec![h1, h2], "seeders", 0);
+        assert_eq!(merged_hl.len(), 1);
+        assert_eq!(merged_hl[0].seeders, 120);
+        assert!(!merged_hl[0].swarm_stats_unknown);
+        assert!(merged_hl[0].verified);
     }
 
     #[tokio::test]

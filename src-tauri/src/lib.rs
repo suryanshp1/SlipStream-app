@@ -24,7 +24,9 @@ use std::{
 
 use parking_lot::RwLock;
 use slipstream_core::{
-    search::{SearchQueryRequest, SearchResponse, SearchResultItem},
+    search::{
+        SearchCategory, SearchQueryRequest, SearchResponse, SearchResultItem, SearchStreamEvent,
+    },
     services::{launch_external_media_player, StreamLaunchResult},
     AddRequest, AppSettings, IntakePreview, NetworkInterfaceInfo, NetworkTransparencyReport,
     ShieldStatus, SlipstreamDaemon, TelemetrySnapshot, TorrentEngine, TorrentInspectorDetail,
@@ -350,6 +352,34 @@ async fn search_torrents(
 }
 
 #[tauri::command]
+async fn search_torrents_stream(
+    state: State<'_, AppState>,
+    req: SearchQueryRequest,
+    on_event: Channel<SearchStreamEvent>,
+) -> Result<(), String> {
+    state
+        .daemon
+        .search_stream(req, |ev| {
+            let _ = on_event.send(ev);
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn browse_trending(
+    state: State<'_, AppState>,
+    category: SearchCategory,
+    limit: Option<usize>,
+) -> Result<SearchResponse, String> {
+    state
+        .daemon
+        .browse_trending(category, limit)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn get_network_transparency(state: State<'_, AppState>) -> NetworkTransparencyReport {
     state.daemon.network_transparency_report()
 }
@@ -448,6 +478,8 @@ pub fn run() {
             run_vpn_leak_test,
             search_indexers,
             search_torrents,
+            search_torrents_stream,
+            browse_trending,
             get_network_transparency,
         ])
         .build(tauri::generate_context!())

@@ -154,6 +154,28 @@ pub async fn connect_tcp_bound(target: SocketAddr, interface_name: &str) -> Resu
     Ok(stream)
 }
 
+/// Create a non-blocking UDP socket bound strictly to `interface_name` (`IP_BOUND_IF` / `IPV6_BOUND_IF`)
+/// when active, for zero-leak BEP-15 tracker scrape / diagnostics.
+pub fn create_bound_udp_socket(
+    is_ipv6: bool,
+    interface_name: Option<&str>,
+) -> Result<tokio::net::UdpSocket> {
+    let domain = if is_ipv6 { Domain::IPV6 } else { Domain::IPV4 };
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_nonblocking(true)?;
+    if let Some(iface) = interface_name {
+        bind_socket_to_interface(&sock, iface, is_ipv6)?;
+    }
+    let bind_addr: SocketAddr = if is_ipv6 {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    };
+    sock.bind(&bind_addr.into())?;
+    let std_udp: std::net::UdpSocket = sock.into();
+    Ok(tokio::net::UdpSocket::from_std(std_udp)?)
+}
+
 /// Enumerates all live kernel network interfaces via `getifaddrs(3)` and classifies VPN tunnels.
 /// Explicitly filters out Apple's internal link-local/control `utun0`..`utun9` interfaces that only
 /// hold `fe80::` addresses (Back to My Mac / iCloud Private Relay control / Skywalk).

@@ -279,6 +279,8 @@ export interface SearchResultItem {
   quality_tags: string[];
   created_unix: number | null;
   relevance?: number;
+  swarm_stats_unknown?: boolean;
+  uploader?: string | null;
 }
 
 export interface SearchResponse {
@@ -292,6 +294,25 @@ export interface SearchResponse {
   deep?: boolean;
   query_variants?: string[];
 }
+
+export type SearchStreamEvent =
+  | {
+      kind: 'batch';
+      provider_stat: ProviderSearchStat;
+      provider_stats: ProviderSearchStat[];
+      items: SearchResultItem[];
+      total_raw_hits: number;
+      elapsed_ms: number;
+    }
+  | {
+      kind: 'swarm_enriched';
+      items: SearchResultItem[];
+      elapsed_ms: number;
+    }
+  | {
+      kind: 'done';
+      response: SearchResponse;
+    };
 
 export interface NetworkTransparencyReport {
   analytics_or_telemetry_endpoints: string[];
