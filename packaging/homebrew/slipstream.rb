@@ -1,11 +1,16 @@
 cask "slipstream" do
   version "1.0.0"
-  sha256 :no_check
+  sha256 "674547965e807e13b8a6efa1c978c8d43ed5e0333bb050dc3acccc185e971d9e"
 
-  url "https://github.com/slipstream-bt/slipstream/releases/download/v#{version}/Slipstream_#{version}_aarch64.dmg"
+  url "https://github.com/suryanshp1/SlipStream-app/releases/download/v#{version}/Slipstream_#{version}_aarch64.dmg"
   name "Slipstream"
   desc "Native Apple Silicon BitTorrent client with Zero-Leak Smart VPN Sentinel"
-  homepage "https://github.com/slipstream-bt/slipstream"
+  homepage "https://suryanshp1.github.io/SlipStream-web"
+
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
 
   depends_on arch: :arm64
   depends_on macos: ">= :ventura"
