@@ -18,6 +18,15 @@ cask "slipstream" do
   app "Slipstream.app"
   binary "#{appdir}/Slipstream.app/Contents/MacOS/slipstream-cli", target: "slipstream"
 
+  caveats <<~EOS
+    Slipstream is ad-hoc signed (not notarized with an Apple Developer ID).
+    To avoid macOS Gatekeeper blocking the app on first launch, install with:
+      brew install --cask --no-quarantine slipstream
+
+    If already installed without --no-quarantine, remove the quarantine flag:
+      xattr -cr /Applications/Slipstream.app
+  EOS
+
   zap trash: [
     "~/Library/Application Support/com.slipstream.app",
     "~/Library/Caches/com.slipstream.app",

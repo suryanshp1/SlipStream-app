@@ -185,6 +185,13 @@ if [[ -n "$SIGN_IDENTITY" ]]; then
     --entitlements "$ENTITLEMENTS" \
     --sign "$SIGN_IDENTITY" "$APP_PATH"
   codesign --verify --strict --verbose=2 "$APP_PATH"
+else
+  echo "==> Ad-hoc signing $PRODUCT_NAME.app inside-out (no Apple Developer ID)..."
+  for bin in "$APP_PATH/Contents/MacOS/"*; do
+    codesign --force --sign - "$bin"
+  done
+  codesign --force --sign - --entitlements "$ENTITLEMENTS" "$APP_PATH"
+  codesign --verify --strict --verbose=2 "$APP_PATH"
 fi
 
 STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/slipstream-dmg.XXXXXX")"
