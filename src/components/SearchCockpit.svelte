@@ -34,6 +34,7 @@
     formatRelativeAge,
     formatSpeed,
     preferredSearchSource,
+    searchResultKey,
   } from '../lib/format';
 
   const SEARCH_CATEGORIES: { id: SearchCategory; label: string }[] = [
@@ -75,6 +76,7 @@
     searchHasRun: boolean;
     recentSearches: string[];
     grabbingKeys: Record<string, boolean>;
+    grabbedHashesByKey: Record<string, string>;
     enabledSearchEngineCount: number;
     torrentsByHash: Map<string, TorrentSummary>;
     searchInputEl: HTMLInputElement | null;
@@ -112,6 +114,7 @@
     searchHasRun,
     recentSearches,
     grabbingKeys,
+    grabbedHashesByKey,
     enabledSearchEngineCount,
     torrentsByHash,
     searchInputEl = $bindable(),
@@ -144,10 +147,6 @@
       rows: displayedSearchResults.slice(startIdx, endIdx),
     };
   });
-
-  function resultKey(item: SearchResultItem): string {
-    return `${item.indexer_id}:${(item.info_hash ?? item.download_url).toLowerCase()}`;
-  }
 
   function signalBars(score: number, suspicious: boolean): number {
     if (suspicious || score <= 0) return 0;
@@ -395,10 +394,11 @@
     {:else if displayedSearchResults.length > 0}
       <div class="search-virtual-spacer" style="height: {virtualSlice.totalHeight}px;">
         <div class="search-virtual-window" style="transform: translateY({virtualSlice.offsetY}px);">
-          {#each virtualSlice.rows as item (resultKey(item))}
-            {@const lowerHash = item.info_hash?.toLowerCase() ?? ''}
+          {#each virtualSlice.rows as item (searchResultKey(item))}
+            {@const itemKey = searchResultKey(item)}
+            {@const lowerHash = item.info_hash?.trim().toLowerCase() || grabbedHashesByKey[itemKey] || ''}
             {@const liveTorrent = lowerHash ? torrentsByHash.get(lowerHash) : undefined}
-            {@const isGrabbing = Boolean(grabbingKeys[resultKey(item)])}
+            {@const isGrabbing = Boolean(grabbingKeys[itemKey])}
             {@const bars = signalBars(item.health_score ?? 0, item.suspicious)}
             {@const ageLabel = formatRelativeAge(item.created_unix, item.publish_date)}
             <div class="search-result-row" class:in-queue={Boolean(liveTorrent)} class:is-suspicious={item.suspicious}>
@@ -484,6 +484,7 @@
                     </div>
                   </div>
                   <button
+                    type="button"
                     class="btn btn-emerald btn-sm"
                     title="Stream in IINA / VLC"
                     onclick={() => onLaunchStream(liveTorrent.info_hash)}
@@ -492,6 +493,7 @@
                     <span>Play</span>
                   </button>
                   <button
+                    type="button"
                     class="btn btn-icon btn-sm"
                     title={liveTorrent.state === 'paused' ? 'Resume transfer' : 'Pause transfer'}
                     onclick={() => onTogglePause(liveTorrent)}
@@ -503,6 +505,7 @@
                     {/if}
                   </button>
                   <button
+                    type="button"
                     class="btn btn-sm"
                     title="Jump to torrent in Transfers queue"
                     onclick={() => onJumpToQueue(liveTorrent.info_hash)}
@@ -512,6 +515,7 @@
                   </button>
                 {:else if item.suspicious}
                   <button
+                    type="button"
                     class="btn btn-danger btn-sm"
                     onclick={() => onOpenIntake(preferredSearchSource(item))}
                   >
@@ -520,6 +524,7 @@
                   </button>
                 {:else}
                   <button
+                    type="button"
                     class="btn btn-primary btn-sm"
                     disabled={isGrabbing}
                     title="Instant Download (stays in Search)"
@@ -529,6 +534,7 @@
                     <span>{isGrabbing ? 'Queuing…' : 'Download'}</span>
                   </button>
                   <button
+                    type="button"
                     class="btn btn-emerald btn-sm"
                     disabled={isGrabbing}
                     title="Sequential HTTP 206 Stream in IINA / VLC"
@@ -538,6 +544,7 @@
                     <span>Stream</span>
                   </button>
                   <button
+                    type="button"
                     class="btn btn-icon btn-sm btn-ghost"
                     title="Preview file tree & Malware Shield before downloading"
                     onclick={() => onOpenIntake(preferredSearchSource(item))}

@@ -629,7 +629,7 @@ impl TorrentEngine for LibrqbitEngine {
             std::fs::create_dir_all(&scratch)?;
             Some(scratch.to_string_lossy().into_owned())
         } else {
-            req.save_path.clone()
+            req.save_path.clone().filter(|s| !s.trim().is_empty())
         };
 
         let add = Self::decode_add_source(&req)?;

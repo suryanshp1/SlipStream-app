@@ -64,26 +64,36 @@ export function formatRelativeAge(createdUnix: number | null, fallbackDate: stri
   return `${Math.floor(diff / (86400 * 365))}y ago`;
 }
 
+export function searchResultKey(item: {
+  indexer_id: string;
+  info_hash: string | null;
+  download_url: string;
+  title?: string;
+}): string {
+  const identity = item.info_hash?.trim() || item.download_url?.trim() || item.title?.trim() || '';
+  return `${item.indexer_id}:${identity.toLowerCase()}`;
+}
+
 export function preferredSearchSource(item: {
   indexer_id: string;
   download_url: string;
   magnet_url: string | null;
 }): string {
-  if (
-    item.indexer_id === 'archive_org' &&
-    item.download_url &&
-    !item.download_url.startsWith('magnet:')
-  ) {
-    return item.download_url;
+  const dl = item.download_url?.trim() ?? '';
+  const mag = item.magnet_url?.trim() ?? '';
+  if (item.indexer_id === 'archive_org' && dl && !dl.startsWith('magnet:')) {
+    return dl;
   }
-  return item.magnet_url ?? item.download_url;
+  return mag || dl;
 }
 
 export function fallbackSearchSource(
   item: { download_url: string; magnet_url: string | null },
   primary: string,
 ): string | null {
-  const candidate = primary === item.download_url ? item.magnet_url : item.download_url;
+  const dl = item.download_url?.trim() ?? '';
+  const mag = item.magnet_url?.trim() ?? '';
+  const candidate = primary === dl ? mag : dl;
   return candidate && candidate !== primary ? candidate : null;
 }
 

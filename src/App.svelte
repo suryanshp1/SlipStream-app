@@ -33,6 +33,7 @@
     fallbackSearchSource,
     matchesSearchRefineDsl,
     preferredSearchSource,
+    searchResultKey,
   } from './lib/format';
 
   const TORRENT_OP_TIMEOUT_MS = 35_000;
@@ -139,6 +140,7 @@
   let searchHasRun = $state(false);
   let recentSearches = $state<string[]>([]);
   let grabbingKeys = $state<Record<string, boolean>>({});
+  let grabbedHashesByKey = $state<Record<string, string>>({});
   let searchInputEl = $state<HTMLInputElement | null>(null);
 
   // ── VPN Diagnostics & Settings State ───────────────────────────────────────
@@ -553,10 +555,6 @@
     }
   }
 
-  function resultKey(item: SearchResultItem): string {
-    return (item.info_hash ?? item.download_url).toLowerCase();
-  }
-
   async function toggleBuiltinProvider(providerId: string) {
     if (!settings) return;
     settings.builtin_providers = settings.builtin_providers.map((p: BuiltinProviderConfig) =>
@@ -585,29 +583,39 @@
 
   async function quickGrabResult(item: SearchResultItem, streamImmediately = false) {
     const primarySource = preferredSearchSource(item);
+    if (!primarySource) {
+      notify('No magnet or .torrent link available for this result');
+      return;
+    }
     if (item.suspicious) {
       openIntakeModal(primarySource);
       return;
     }
-    const key = resultKey(item);
+    const key = searchResultKey(item);
     if (grabbingKeys[key]) return;
-    if (item.info_hash && torrentsByHash.has(item.info_hash.toLowerCase())) {
+    const knownHash = item.info_hash?.trim().toLowerCase() || grabbedHashesByKey[key] || '';
+    if (knownHash && torrentsByHash.has(knownHash)) {
       if (streamImmediately) {
-        await launchStream(item.info_hash.toLowerCase());
+        await launchStream(knownHash);
       } else {
-        selectedHash = item.info_hash.toLowerCase();
+        selectedHash = knownHash;
         activeView = 'all';
       }
       return;
     }
 
     grabbingKeys = { ...grabbingKeys, [key]: true };
+    notify(
+      streamImmediately
+        ? `Resolving "${item.title}" to stream…`
+        : `Queuing "${item.title}"…`
+    );
     const addFromSource = (source: string) =>
       invokeWithTimeout<TorrentSummary>('add_torrent', {
         req: {
           source_url_or_magnet: source,
           torrent_bytes_b64: null,
-          save_path: settings?.download_dir ?? null,
+          save_path: settings?.download_dir?.trim() || null,
           selected_files: null,
           sequential: streamImmediately,
           paused: false,
@@ -622,8 +630,11 @@
       } catch (primaryErr) {
         const fallbackSource = fallbackSearchSource(item, primarySource);
         if (!fallbackSource) throw primaryErr;
+        notify(`Primary source failed — trying fallback for "${item.title}"…`);
         summary = await addFromSource(fallbackSource);
       }
+      const lowerHash = summary.info_hash.toLowerCase();
+      grabbedHashesByKey = { ...grabbedHashesByKey, [key]: lowerHash };
       selectedHash = summary.info_hash;
       notify(
         streamImmediately
@@ -830,32 +841,7 @@
     if (view === 'vpn' && !vpnDiag) {
       runVpnTest();
     } else if (view === 'settings') {
-      const handleIncomingIntake = (target: string) => {
-      if (!target) return;
-      openIntakeModal(target);
-      void runPreFlightPreview();
-    };
-
-    let unlistenOpenIntake: (() => void) | undefined;
-    listen<string>('slipstream://open-intake', (event) => {
-      // Drain queue too so we don't double-open the same target on cold boot
-      invoke<string[]>('take_pending_opens').catch(() => []);
-      handleIncomingIntake(event.payload);
-    })
-      .then((unlisten) => {
-        unlistenOpenIntake = unlisten;
-      })
-      .catch(() => {});
-
-    invoke<string[]>('take_pending_opens')
-      .then((targets) => {
-        if (targets.length > 0) {
-          handleIncomingIntake(targets[targets.length - 1]);
-        }
-      })
-      .catch(() => {});
-
-    loadSettingsAndInterfaces();
+      loadSettingsAndInterfaces();
     }
   }
 </script>
@@ -974,6 +960,7 @@
         {searchHasRun}
         {recentSearches}
         {grabbingKeys}
+        {grabbedHashesByKey}
         {enabledSearchEngineCount}
         {torrentsByHash}
         bind:searchInputEl

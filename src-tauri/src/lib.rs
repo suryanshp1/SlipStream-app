@@ -119,6 +119,99 @@ fn format_speed_short(bps: u64) -> String {
     }
 }
 
+fn format_speed_compact(bps: u64) -> String {
+    if bps == 0 {
+        return "0B".to_string();
+    }
+    if bps < 1024 {
+        return format!("{bps}B");
+    }
+    let kib = bps as f64 / 1024.0;
+    if kib < 1024.0 {
+        format!("{:.0}K", kib)
+    } else if kib < 1024.0 * 1024.0 {
+        format!("{:.1}M", kib / 1024.0)
+    } else {
+        format!("{:.1}G", kib / (1024.0 * 1024.0))
+    }
+}
+
+fn shield_dot(status: ShieldStatus) -> &'static str {
+    match status {
+        ShieldStatus::LockedVerified => "🟢",
+        ShieldStatus::RebindingOrWarning => "🟡",
+        ShieldStatus::HaltedBlocked => "🔴",
+        ShieldStatus::Unlocked => "⚪",
+    }
+}
+
+fn format_tray_title(status: ShieldStatus, down_bps: u64, up_bps: u64) -> String {
+    let dot = shield_dot(status);
+    match (down_bps > 0, up_bps > 0) {
+        (false, false) => dot.to_string(),
+        (true, false) => format!("{dot} ↓{}", format_speed_compact(down_bps)),
+        (false, true) => format!("{dot} ↑{}", format_speed_compact(up_bps)),
+        (true, true) => format!(
+            "{dot} ↓{} ↑{}",
+            format_speed_compact(down_bps),
+            format_speed_compact(up_bps)
+        ),
+    }
+}
+
+fn next_tray_title(
+    status: ShieldStatus,
+    down_bps: u64,
+    up_bps: u64,
+    active_downloads: usize,
+    had_speed_title: bool,
+    zero_speed_ticks: u8,
+) -> (String, u8) {
+    if down_bps == 0 && up_bps == 0 {
+        let next_ticks = zero_speed_ticks.saturating_add(1);
+        if active_downloads > 0 && had_speed_title && next_ticks < 2 {
+            (format!("{} ↓0B", shield_dot(status)), next_ticks)
+        } else {
+            (shield_dot(status).to_string(), next_ticks)
+        }
+    } else {
+        (format_tray_title(status, down_bps, up_bps), 0)
+    }
+}
+
+fn format_vpn_hud_label(status: ShieldStatus, bound_iface: Option<&str>) -> String {
+    match (status, bound_iface) {
+        (ShieldStatus::LockedVerified, Some(iface)) => {
+            format!("🟢 VPN Shield Locked: {} (IP_BOUND_IF)", iface)
+        }
+        (ShieldStatus::RebindingOrWarning, Some(iface)) => {
+            format!("🟡 VPN Shield Warning on {} (Check DNS)", iface)
+        }
+        (ShieldStatus::HaltedBlocked, _) => {
+            "🔴 VPN Disconnected — Fail-Closed (0 B/s)".to_string()
+        }
+        _ => "⚪ VPN Shield: Off (Standard Routing)".to_string(),
+    }
+}
+
+fn format_speed_hud_label(
+    down_bps: u64,
+    up_bps: u64,
+    active_downloads: usize,
+    seeding_count: usize,
+) -> String {
+    if down_bps == 0 && up_bps == 0 && active_downloads == 0 && seeding_count == 0 {
+        return "Transfers: Idle".to_string();
+    }
+    format!(
+        "Transfers: ↓{} · ↑{} ({} down, {} seed)",
+        format_speed_short(down_bps),
+        format_speed_short(up_bps),
+        active_downloads,
+        seeding_count
+    )
+}
+
 pub fn create_or_focus_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
@@ -633,6 +726,7 @@ fn setup_macos_menu_bar_tray(
         false,
         None::<&str>,
     )?;
+    let speed_item = MenuItem::with_id(app, "speed_hud", "Transfers: Idle", false, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let pause_all_item = MenuItem::with_id(app, "pause_all", "Pause All Transfers", true, None::<&str>)?;
     let resume_all_item = MenuItem::with_id(app, "resume_all", "Resume All Transfers", true, None::<&str>)?;
@@ -645,6 +739,7 @@ fn setup_macos_menu_bar_tray(
         &[
             &open_item,
             &vpn_item,
+            &speed_item,
             &sep1,
             &pause_all_item,
             &resume_all_item,
@@ -705,45 +800,132 @@ fn setup_macos_menu_bar_tray(
         })
         .build(app)?;
 
-    // Ambient Menu Bar live speed + VPN Shield dot updater (every 2s, near-zero CPU)
+    // Ambient Menu Bar live speed + VPN Shield dot updater (every 2s, near-zero CPU).
+    // Uses compact speed formatting and change-guarded AppKit updates with 1-tick zero-speed
+    // hysteresis so transient 0 B/s dips do not flap NSStatusItem width against the Mac notch.
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(2));
+        let mut last_title: Option<String> = None;
+        let mut last_vpn_label: Option<String> = None;
+        let mut last_speed_label: Option<String> = None;
+        let mut zero_speed_ticks: u8 = 0;
+
         loop {
             interval.tick().await;
             let snap = daemon.build_telemetry_snapshot(Some((0, 0))).await;
-            let dot = match snap.shield_status {
-                ShieldStatus::LockedVerified => "🟢",
-                ShieldStatus::RebindingOrWarning => "🟡",
-                ShieldStatus::HaltedBlocked => "🔴",
-                ShieldStatus::Unlocked => "⚪",
-            };
-            let title = if snap.global_download_bps > 0 || snap.global_upload_bps > 0 {
-                format!(
-                    "{} ↓{} ↑{}",
-                    dot,
-                    format_speed_short(snap.global_download_bps),
-                    format_speed_short(snap.global_upload_bps)
-                )
-            } else {
-                dot.to_string()
-            };
-            let _ = tray.set_title(Some(&title));
 
-            let vpn_label = match (snap.shield_status, snap.bound_vpn_interface.as_deref()) {
-                (ShieldStatus::LockedVerified, Some(iface)) => {
-                    format!("🟢 VPN Shield Locked: {} (IP_BOUND_IF)", iface)
+            let had_speed_title = last_title
+                .as_deref()
+                .is_some_and(|t| t.contains('↓') || t.contains('↑'));
+            let (title, next_zero_ticks) = next_tray_title(
+                snap.shield_status,
+                snap.global_download_bps,
+                snap.global_upload_bps,
+                snap.active_downloads,
+                had_speed_title,
+                zero_speed_ticks,
+            );
+            zero_speed_ticks = next_zero_ticks;
+
+            if last_title.as_deref() != Some(title.as_str()) {
+                if tray.set_title(Some(&title)).is_ok() {
+                    last_title = Some(title);
                 }
-                (ShieldStatus::RebindingOrWarning, Some(iface)) => {
-                    format!("🟡 VPN Shield Warning on {} (Check DNS)", iface)
+            }
+
+            let vpn_label = format_vpn_hud_label(
+                snap.shield_status,
+                snap.bound_vpn_interface.as_deref(),
+            );
+            if last_vpn_label.as_deref() != Some(vpn_label.as_str()) {
+                if vpn_item.set_text(&vpn_label).is_ok() {
+                    last_vpn_label = Some(vpn_label);
                 }
-                (ShieldStatus::HaltedBlocked, _) => {
-                    "🔴 VPN Disconnected — Fail-Closed (0 B/s)".to_string()
+            }
+
+            let speed_label = format_speed_hud_label(
+                snap.global_download_bps,
+                snap.global_upload_bps,
+                snap.active_downloads,
+                snap.seeding_count,
+            );
+            if last_speed_label.as_deref() != Some(speed_label.as_str()) {
+                if speed_item.set_text(&speed_label).is_ok() {
+                    last_speed_label = Some(speed_label);
                 }
-                _ => "⚪ VPN Shield: Off (Standard Routing)".to_string(),
-            };
-            let _ = vpn_item.set_text(vpn_label);
+            }
         }
     });
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_speed_compact_bounds_width() {
+        assert_eq!(format_speed_compact(0), "0B");
+        assert_eq!(format_speed_compact(512), "512B");
+        assert_eq!(format_speed_compact(450 * 1024), "450K");
+        assert_eq!(format_speed_compact(1_500_000), "1.4M");
+        assert_eq!(format_speed_compact(2 * 1024 * 1024 * 1024), "2.0G");
+    }
+
+    #[test]
+    fn test_format_tray_title_omits_zero_directions() {
+        assert_eq!(format_tray_title(ShieldStatus::Unlocked, 0, 0), "⚪");
+        assert_eq!(
+            format_tray_title(ShieldStatus::LockedVerified, 1_500_000, 0),
+            "🟢 ↓1.4M"
+        );
+        assert_eq!(
+            format_tray_title(ShieldStatus::RebindingOrWarning, 0, 128 * 1024),
+            "🟡 ↑128K"
+        );
+        assert_eq!(
+            format_tray_title(ShieldStatus::HaltedBlocked, 256 * 1024, 64 * 1024),
+            "🔴 ↓256K ↑64K"
+        );
+    }
+
+    #[test]
+    fn test_next_tray_title_hysteresis_avoids_idle_expansion_and_flapping() {
+        // Stalled active download starting from dot-only does not expand to "↓0B"
+        let (t1, z1) = next_tray_title(ShieldStatus::Unlocked, 0, 0, 1, false, 0);
+        assert_eq!(t1, "⚪");
+        assert_eq!(z1, 1);
+
+        // Single 0 B/s dip from an active speed title holds "↓0B" for 1 tick
+        let (t2, z2) = next_tray_title(ShieldStatus::Unlocked, 0, 0, 1, true, 0);
+        assert_eq!(t2, "⚪ ↓0B");
+        assert_eq!(z2, 1);
+
+        // Second consecutive 0 B/s tick collapses cleanly to dot
+        let (t3, z3) = next_tray_title(ShieldStatus::Unlocked, 0, 0, 1, true, z2);
+        assert_eq!(t3, "⚪");
+        assert_eq!(z3, 2);
+
+        // Resuming transfer resets zero streak
+        let (t4, z4) = next_tray_title(ShieldStatus::Unlocked, 512 * 1024, 0, 1, false, z3);
+        assert_eq!(t4, "⚪ ↓512K");
+        assert_eq!(z4, 0);
+    }
+
+    #[test]
+    fn test_format_hud_labels() {
+        assert_eq!(
+            format_speed_hud_label(0, 0, 0, 0),
+            "Transfers: Idle"
+        );
+        assert_eq!(
+            format_speed_hud_label(1_500_000, 64 * 1024, 1, 0),
+            "Transfers: ↓1.4 MB/s · ↑64 KB/s (1 down, 0 seed)"
+        );
+        assert_eq!(
+            format_vpn_hud_label(ShieldStatus::LockedVerified, Some("utun4")),
+            "🟢 VPN Shield Locked: utun4 (IP_BOUND_IF)"
+        );
+    }
 }
