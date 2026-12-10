@@ -65,6 +65,7 @@ export interface TelemetrySnapshot {
   dns_warning: string | null;
   power_disk: PowerAndDiskStatus;
   localhost_http_port: number;
+  viewport_start?: number;
   torrents: TorrentSummary[];
 }
 

@@ -1739,6 +1739,15 @@ pub async fn query_subsplease(
 }
 
 pub fn parse_tokyotosho_rss(xml: &str) -> Result<Vec<SearchResultItem>> {
+    let trimmed = xml.trim();
+    // tokyotosho.info/rss.php omits the <rss><channel> prologue on 0-hit queries
+    // and emits only orphaned closing tags (`</channel>\n</rss>`).
+    if trimmed.is_empty()
+        || (trimmed.starts_with("</channel>") && !trimmed.contains("<item"))
+    {
+        return Ok(Vec::new());
+    }
+
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
 
@@ -4622,6 +4631,9 @@ search:
         assert_eq!(tt[0].title, "Frieren Ep 01");
         assert!(tt[0].verified);
         assert_eq!(tt[0].size_bytes, 1_342_177_280);
+        // Zero-hit upstream response omits <rss><channel> and emits only `</channel>\n</rss>`
+        assert!(parse_tokyotosho_rss("</channel>\n</rss>").unwrap().is_empty());
+        assert!(parse_tokyotosho_rss("   ").unwrap().is_empty());
 
         // DMHY + Mikan share the exact same infohash (DMHY uses base32, Mikan uses hex filename!)
         let dmhy_xml = r#"<rss version="2.0"><channel><item>

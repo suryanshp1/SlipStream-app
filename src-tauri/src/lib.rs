@@ -14,6 +14,8 @@
 //!     8–80s hidden-window first-frame stall).
 
 use std::{
+    io::{BufRead, BufReader as StdBufReader, Write},
+    os::unix::net::UnixStream as StdUnixStream,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -24,13 +26,16 @@ use std::{
 
 use parking_lot::RwLock;
 use slipstream_core::{
+    normalize_open_target,
     search::{
         SearchCategory, SearchQueryRequest, SearchResponse, SearchResultItem, SearchStreamEvent,
     },
-    services::{launch_external_media_player, StreamLaunchResult},
-    AddRequest, AppSettings, IntakePreview, NetworkInterfaceInfo, NetworkTransparencyReport,
-    ShieldStatus, SlipstreamDaemon, TelemetrySnapshot, TorrentEngine, TorrentInspectorDetail,
-    TorrentSummary, VpnDiagnostics,
+    services::{
+        default_ipc_socket_path, launch_external_media_player, StreamLaunchResult, UnixSocketCommand,
+    },
+    AddRequest, AppSettings, DaemonUiEvent, IntakePreview, NetworkInterfaceInfo,
+    NetworkTransparencyReport, ShieldStatus, SlipstreamDaemon, TelemetrySnapshot, TorrentEngine,
+    TorrentInspectorDetail, TorrentSummary, VpnDiagnostics,
 };
 use tauri::{
     http::{Response as HttpResponse, StatusCode},
@@ -38,7 +43,7 @@ use tauri::{
     ipc::Channel,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, RunEvent, State, TitleBarStyle, WebviewUrl, WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, RunEvent, State, TitleBarStyle, WebviewUrl, WebviewWindowBuilder,
 };
 use tokio::process::Command;
 use tracing::info;
@@ -47,6 +52,59 @@ pub struct AppState {
     pub daemon: Arc<SlipstreamDaemon>,
     pub viewport: Arc<RwLock<Option<(usize, usize)>>>,
     pub telemetry_cancel: Arc<AtomicBool>,
+    pub pending_opens: Arc<RwLock<Vec<String>>>,
+}
+
+fn try_forward_to_running_instance(headless_boot: bool, open_targets: &[String]) -> bool {
+    let sock_path = default_ipc_socket_path();
+    let Ok(mut stream) = StdUnixStream::connect(&sock_path) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    let send_one = |s: &mut StdUnixStream, cmd: &UnixSocketCommand| -> bool {
+        let Ok(mut bytes) = serde_json::to_vec(cmd) else {
+            return false;
+        };
+        bytes.push(b'\n');
+        if s.write_all(&bytes).is_err() {
+            return false;
+        }
+        let mut reader = StdBufReader::new(s);
+        let mut line = String::new();
+        reader.read_line(&mut line).is_ok() && !line.is_empty()
+    };
+
+    if open_targets.is_empty() {
+        let cmd = if headless_boot {
+            UnixSocketCommand::Status
+        } else {
+            UnixSocketCommand::FocusWindow
+        };
+        return send_one(&mut stream, &cmd);
+    }
+
+    let mut any_ok = false;
+    for target in open_targets {
+        if send_one(
+            &mut stream,
+            &UnixSocketCommand::OpenInput {
+                input: target.clone(),
+            },
+        ) {
+            any_ok = true;
+        }
+    }
+    any_ok
+}
+
+fn queue_open_target(app: &AppHandle, target: String) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.pending_opens.write().push(target.clone());
+    }
+    create_or_focus_main_window(app);
+    let _ = app.emit("slipstream://open-intake", target);
 }
 
 fn format_speed_short(bps: u64) -> String {
@@ -128,8 +186,15 @@ async fn subscribe_telemetry(
 }
 
 #[tauri::command]
-fn set_viewport_window(state: State<'_, AppState>, start: usize, end: usize) {
-    *state.viewport.write() = Some((start, end));
+fn set_viewport_window(
+    state: State<'_, AppState>,
+    start: Option<usize>,
+    end: Option<usize>,
+) {
+    *state.viewport.write() = match (start, end) {
+        (Some(s), Some(e)) => Some((s, e)),
+        _ => None,
+    };
 }
 
 #[tauri::command]
@@ -380,6 +445,11 @@ async fn browse_trending(
 }
 
 #[tauri::command]
+fn take_pending_opens(state: State<'_, AppState>) -> Vec<String> {
+    std::mem::take(&mut *state.pending_opens.write())
+}
+
+#[tauri::command]
 fn get_network_transparency(state: State<'_, AppState>) -> NetworkTransparencyReport {
     state.daemon.network_transparency_report()
 }
@@ -397,6 +467,16 @@ pub fn run() {
         .init();
 
     let headless_boot = std::env::args().any(|a| a == "--headless" || a == "--background");
+    let open_targets: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .filter_map(|a| normalize_open_target(&a))
+        .collect();
+
+    if try_forward_to_running_instance(headless_boot, &open_targets) {
+        info!("Forwarded launch to active Slipstream instance via ipc.sock");
+        return;
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -442,13 +522,25 @@ pub fn run() {
             daemon: daemon.clone(),
             viewport: Arc::new(RwLock::new(None)),
             telemetry_cancel: Arc::new(AtomicBool::new(false)),
+            pending_opens: Arc::new(RwLock::new(open_targets.clone())),
         })
         .setup(move |app| {
             setup_macos_menu_bar_tray(app.handle(), daemon_for_tray.clone())?;
 
+            let mut ui_rx = daemon.subscribe_ui_events();
+            let ui_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(ev) = ui_rx.recv().await {
+                    match ev {
+                        DaemonUiEvent::FocusWindow => create_or_focus_main_window(&ui_handle),
+                        DaemonUiEvent::OpenInput(target) => queue_open_target(&ui_handle, target),
+                    }
+                }
+            });
+
             // Rule 2 (PRD Section 4.4): Never initialize a hidden WebView!
             // Create main window ONLY on interactive launch; skip completely on `--headless` login boot.
-            if !headless_boot {
+            if !headless_boot || !open_targets.is_empty() {
                 create_or_focus_main_window(app.handle());
             } else {
                 info!("Headless Login-Item boot: zero WKWebView allocated (<25 MB Menu Bar mode)");
@@ -458,6 +550,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             subscribe_telemetry,
             set_viewport_window,
+            take_pending_opens,
             preview_intake,
             add_torrent,
             inspect_torrent,
@@ -512,6 +605,14 @@ pub fn run() {
         } => {
             if !has_visible_windows {
                 create_or_focus_main_window(app_handle);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        RunEvent::Opened { urls } => {
+            for url in urls {
+                if let Some(target) = normalize_open_target(url.as_str()) {
+                    queue_open_target(app_handle, target);
+                }
             }
         }
         _ => {}

@@ -6,7 +6,10 @@ pub mod search;
 pub mod security;
 pub mod services;
 
-pub use daemon::{AppSettings, NetworkTransparencyReport, SlipstreamDaemon, TelemetrySnapshot};
+pub use daemon::{
+    normalize_open_target, AppSettings, DaemonUiEvent, NetworkTransparencyReport, SlipstreamDaemon,
+    TelemetrySnapshot,
+};
 pub use engine::{
     AddRequest, EngineConfig, IntakePreview, LibrqbitEngine, TorrentEngine, TorrentInspectorDetail,
     TorrentSummary,

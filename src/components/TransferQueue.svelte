@@ -15,8 +15,11 @@
   interface Props {
     torrents: TorrentSummary[];
     totalTorrents: number;
+    viewportStart?: number;
+    isFiltered?: boolean;
     filterText: string;
     selectedHash: string | null;
+    onViewportChange?: (start: number, end: number) => void;
     onSelect: (hash: string) => void;
     onStream: (hash: string, fileIndex?: number, watchAndPurge?: boolean) => void;
     onTogglePause: (torrent: TorrentSummary) => void;
@@ -31,8 +34,11 @@
   let {
     torrents,
     totalTorrents,
+    viewportStart = 0,
+    isFiltered = false,
     filterText,
     selectedHash,
+    onViewportChange,
     onSelect,
     onStream,
     onTogglePause,
@@ -49,15 +55,42 @@
   let tableViewportHeight = $state(600);
 
   let virtualSlice = $derived.by(() => {
+    if (!isFiltered && totalTorrents > 0) {
+      const startIdx = Math.max(0, Math.floor(tableScrollTop / ROW_HEIGHT) - 6);
+      const visibleCount = Math.ceil(tableViewportHeight / ROW_HEIGHT) + 14;
+      const endIdx = Math.min(totalTorrents, startIdx + visibleCount);
+      // Backend already sliced [viewportStart..]; clamp local window cleanly against it
+      const localStart = Math.max(0, startIdx - viewportStart);
+      const localEnd = Math.max(localStart, Math.min(torrents.length, endIdx - viewportStart));
+      const actualStart = viewportStart + localStart;
+      return {
+        startIdx,
+        endIdx,
+        totalHeight: totalTorrents * ROW_HEIGHT,
+        offsetY: actualStart * ROW_HEIGHT,
+        rows: torrents.slice(localStart, localEnd),
+      };
+    }
+
     const total = torrents.length;
     const startIdx = Math.max(0, Math.floor(tableScrollTop / ROW_HEIGHT) - 6);
     const visibleCount = Math.ceil(tableViewportHeight / ROW_HEIGHT) + 14;
     const endIdx = Math.min(total, startIdx + visibleCount);
     return {
+      startIdx,
+      endIdx,
       totalHeight: total * ROW_HEIGHT,
       offsetY: startIdx * ROW_HEIGHT,
       rows: torrents.slice(startIdx, endIdx),
     };
+  });
+
+  $effect(() => {
+    if (!isFiltered && onViewportChange) {
+      const startIdx = Math.max(0, Math.floor(tableScrollTop / ROW_HEIGHT) - 6);
+      const visibleCount = Math.ceil(tableViewportHeight / ROW_HEIGHT) + 14;
+      onViewportChange(startIdx, startIdx + visibleCount);
+    }
   });
 </script>
 

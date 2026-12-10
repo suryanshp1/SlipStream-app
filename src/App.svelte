@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { invoke, Channel } from '@tauri-apps/api/core';
+  import { listen } from '@tauri-apps/api/event';
   import { AlertTriangle, ShieldAlert } from 'lucide-svelte';
   import type {
     AppSettings,
@@ -84,6 +85,7 @@
       status_note: 'Idle',
     },
     localhost_http_port: 51414,
+    viewport_start: 0,
     torrents: [],
   });
 
@@ -153,6 +155,27 @@
       if (toastMessage === msg) toastMessage = null;
     }, 4200);
   }
+
+  let isQueueFiltered = $derived(activeView !== 'all' || filterText.trim().length > 0);
+  let lastViewportKey = '';
+
+  function handleViewportChange(start: number, end: number) {
+    const key = isQueueFiltered ? 'none' : `${start}:${end}`;
+    if (key === lastViewportKey) return;
+    lastViewportKey = key;
+    if (isQueueFiltered) {
+      invoke('set_viewport_window', { start: null, end: null }).catch(() => {});
+    } else {
+      invoke('set_viewport_window', { start, end }).catch(() => {});
+    }
+  }
+
+  $effect(() => {
+    if (isQueueFiltered && lastViewportKey !== 'none') {
+      lastViewportKey = 'none';
+      invoke('set_viewport_window', { start: null, end: null }).catch(() => {});
+    }
+  });
 
   let filteredTorrents = $derived.by(() => {
     const q = filterText.trim().toLowerCase();
@@ -270,6 +293,31 @@
       console.warn('Telemetry channel unavailable outside Tauri runtime:', e)
     );
 
+    const handleIncomingIntake = (target: string) => {
+      if (!target) return;
+      openIntakeModal(target);
+      void runPreFlightPreview();
+    };
+
+    let unlistenOpenIntake: (() => void) | undefined;
+    listen<string>('slipstream://open-intake', (event) => {
+      // Drain queue too so we don't double-open the same target on cold boot
+      invoke<string[]>('take_pending_opens').catch(() => []);
+      handleIncomingIntake(event.payload);
+    })
+      .then((unlisten) => {
+        unlistenOpenIntake = unlisten;
+      })
+      .catch(() => {});
+
+    invoke<string[]>('take_pending_opens')
+      .then((targets) => {
+        if (targets.length > 0) {
+          handleIncomingIntake(targets[targets.length - 1]);
+        }
+      })
+      .catch(() => {});
+
     loadSettingsAndInterfaces();
     try {
       const rawRecent = localStorage.getItem(RECENT_SEARCHES_KEY);
@@ -321,6 +369,7 @@
     return () => {
       clearInterval(inspectorTimer);
       window.removeEventListener('keydown', onKeyDown);
+      unlistenOpenIntake?.();
     };
   });
 
@@ -781,7 +830,32 @@
     if (view === 'vpn' && !vpnDiag) {
       runVpnTest();
     } else if (view === 'settings') {
-      loadSettingsAndInterfaces();
+      const handleIncomingIntake = (target: string) => {
+      if (!target) return;
+      openIntakeModal(target);
+      void runPreFlightPreview();
+    };
+
+    let unlistenOpenIntake: (() => void) | undefined;
+    listen<string>('slipstream://open-intake', (event) => {
+      // Drain queue too so we don't double-open the same target on cold boot
+      invoke<string[]>('take_pending_opens').catch(() => []);
+      handleIncomingIntake(event.payload);
+    })
+      .then((unlisten) => {
+        unlistenOpenIntake = unlisten;
+      })
+      .catch(() => {});
+
+    invoke<string[]>('take_pending_opens')
+      .then((targets) => {
+        if (targets.length > 0) {
+          handleIncomingIntake(targets[targets.length - 1]);
+        }
+      })
+      .catch(() => {});
+
+    loadSettingsAndInterfaces();
     }
   }
 </script>
@@ -846,8 +920,11 @@
         <TransferQueue
           torrents={filteredTorrents}
           totalTorrents={telemetry.total_torrents}
+          viewportStart={isQueueFiltered ? 0 : (telemetry.viewport_start ?? 0)}
+          isFiltered={isQueueFiltered}
           {filterText}
           {selectedHash}
+          onViewportChange={handleViewportChange}
           onSelect={(hash) => {
             selectedHash = hash;
             refreshInspector();

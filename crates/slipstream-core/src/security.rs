@@ -207,37 +207,59 @@ pub fn has_macho_or_script_magic(path: &Path) -> bool {
     ) || magic.starts_with(b"#!")
 }
 
-/// Stamps `com.apple.quarantine` extended attribute onto a downloaded file or directory tree
-/// so macOS Gatekeeper & XProtect inspect any binary a user subsequently opens (PRD FR-08).
-/// Also checks completed non-executable filenames for disguised Mach-O headers.
-pub fn stamp_quarantine_tree(root: &Path) -> Result<Vec<PathBuf>> {
+fn build_quarantine_attr() -> String {
     let ts_hex = format!("{:08x}", Utc::now().timestamp());
     let guid = uuid::Uuid::new_v4().to_string().to_uppercase();
     // Standard macOS LSQuarantine attribute format: `0081;<hex-timestamp>;Slipstream;<UUID>`
     // Flag 0x0081 = kLSQuarantineTypeOtherDownload + Gatekeeper evaluation required.
-    let attr_val = format!("0081;{};Slipstream;{}", ts_hex, guid);
+    format!("0081;{};Slipstream;{}", ts_hex, guid)
+}
 
+fn stamp_single_entry(path: &Path, attr_val: &[u8], disguised_binaries: &mut Vec<PathBuf>) {
+    if let Err(e) = xattr::set(path, "com.apple.quarantine", attr_val) {
+        debug!(path = ?path, "Failed to stamp com.apple.quarantine: {e}");
+    }
+    if path.is_file() && is_disguised_macho(path) {
+        warn!(path = ?path, "Disguised Mach-O binary detected inside media/document extension!");
+        disguised_binaries.push(path.to_path_buf());
+    }
+}
+
+/// Stamps `com.apple.quarantine` strictly onto the explicit list of downloaded file paths
+/// belonging to a finished torrent (never walking shared parent directories like `~/Downloads`).
+pub fn stamp_quarantine_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let attr_val = build_quarantine_attr();
+    let mut disguised_binaries = Vec::new();
+    for p in paths {
+        if !p.exists() {
+            continue;
+        }
+        if p.is_dir() {
+            let mut inner = stamp_quarantine_tree(p)?;
+            disguised_binaries.append(&mut inner);
+        } else {
+            stamp_single_entry(p, attr_val.as_bytes(), &mut disguised_binaries);
+        }
+    }
+    Ok(disguised_binaries)
+}
+
+/// Stamps `com.apple.quarantine` extended attribute onto a downloaded file or directory tree
+/// so macOS Gatekeeper & XProtect inspect any binary a user subsequently opens (PRD FR-08).
+/// Also checks completed non-executable filenames for disguised Mach-O headers.
+pub fn stamp_quarantine_tree(root: &Path) -> Result<Vec<PathBuf>> {
+    let attr_val = build_quarantine_attr();
     let mut disguised_binaries = Vec::new();
 
     if root.is_file() {
-        let _ = xattr::set(root, "com.apple.quarantine", attr_val.as_bytes());
-        if is_disguised_macho(root) {
-            disguised_binaries.push(root.to_path_buf());
-        }
+        stamp_single_entry(root, attr_val.as_bytes(), &mut disguised_binaries);
         return Ok(disguised_binaries);
     }
 
     if root.exists() {
         let _ = xattr::set(root, "com.apple.quarantine", attr_val.as_bytes());
         for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
-            let p = entry.path();
-            if let Err(e) = xattr::set(p, "com.apple.quarantine", attr_val.as_bytes()) {
-                debug!(path = ?p, "Failed to stamp com.apple.quarantine: {e}");
-            }
-            if p.is_file() && is_disguised_macho(p) {
-                warn!(path = ?p, "Disguised Mach-O binary detected inside media/document extension!");
-                disguised_binaries.push(p.to_path_buf());
-            }
+            stamp_single_entry(entry.path(), attr_val.as_bytes(), &mut disguised_binaries);
         }
     }
 
@@ -290,5 +312,23 @@ mod tests {
         let s = String::from_utf8(val).unwrap();
         assert!(s.contains("Slipstream"));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_quarantine_paths_does_not_stamp_parent_dir_or_siblings() {
+        let root = std::env::temp_dir().join(format!("slipstream-qpaths-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("downloaded.pdf");
+        let sibling = root.join("existing_user_resume.pdf");
+        std::fs::write(&target, b"%PDF-1.4").unwrap();
+        std::fs::write(&sibling, b"%PDF-1.4").unwrap();
+
+        stamp_quarantine_paths(&[target.clone()]).unwrap();
+
+        assert!(xattr::get(&target, "com.apple.quarantine").unwrap().is_some());
+        assert!(xattr::get(&sibling, "com.apple.quarantine").unwrap().is_none());
+        assert!(xattr::get(&root, "com.apple.quarantine").unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

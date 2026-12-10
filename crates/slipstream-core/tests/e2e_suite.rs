@@ -131,6 +131,18 @@ async fn test_e2e_daemon_http206_qbit_api_unix_socket_and_fail_closed_vpn() {
         &uuid::Uuid::new_v4().simple().to_string()[..12]
     ));
     std::fs::create_dir_all(&tmp_app_dir).unwrap();
+    let mut init_cfg = slipstream_core::AppSettings::default_for_home();
+    init_cfg.listen_port = 0;
+    init_cfg.localhost_http_port = 0;
+    init_cfg.enable_dht = false;
+    init_cfg.enable_lsd = false;
+    init_cfg.enable_upnp = false;
+    init_cfg.download_dir = tmp_app_dir.join("downloads").to_string_lossy().into_owned();
+    std::fs::write(
+        tmp_app_dir.join("settings.json"),
+        serde_json::to_string_pretty(&init_cfg).unwrap(),
+    )
+    .unwrap();
 
     let daemon = SlipstreamDaemon::boot(Some(tmp_app_dir.clone()))
         .await
@@ -232,7 +244,24 @@ async fn test_e2e_daemon_http206_qbit_api_unix_socket_and_fail_closed_vpn() {
     let base_api = format!("http://127.0.0.1:{}/api/v2", daemon.http_port());
     let login_resp = client.post(format!("{base_api}/auth/login")).send().await.unwrap();
     assert_eq!(login_resp.status().as_u16(), 200);
+    let sid_cookie = login_resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(!sid_cookie.contains(daemon.stream_token()), "qBit SID must never expose HTTP stream token");
     assert_eq!(login_resp.text().await.unwrap(), "Ok.");
+
+    // Cross-origin browser CSRF must be blocked on qBit endpoints
+    let csrf_resp = client
+        .get(format!("{base_api}/torrents/info"))
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_resp.status().as_u16(), 403);
 
     let ver = client
         .get(format!("{base_api}/app/webapiVersion"))
@@ -253,6 +282,13 @@ async fn test_e2e_daemon_http206_qbit_api_unix_socket_and_fail_closed_vpn() {
         .await
         .unwrap();
     assert!(qbit_list.as_array().unwrap().len() >= 1);
+
+    // Disabling qbit_api_enabled must block even metadata/version endpoints
+    let mut no_qbit_cfg = daemon.settings();
+    no_qbit_cfg.qbit_api_enabled = false;
+    daemon.update_settings(no_qbit_cfg).await.unwrap();
+    let disabled_ver = client.get(format!("{base_api}/app/version")).send().await.unwrap();
+    assert_eq!(disabled_ver.status().as_u16(), 403);
 
     // 5. Test Fail-Closed VPN Kill-Switch on nonexistent tunnel (`utun99`) -> immediate Halt (FR-04)
     let mut kill_cfg = daemon.settings();

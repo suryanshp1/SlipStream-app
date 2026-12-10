@@ -214,6 +214,13 @@ pub struct LibrqbitEngine {
     extra_meta: RwLock<HashMap<String, ExtraTorrentMeta>>,
 }
 
+pub struct FinishedTorrentInfo {
+    pub name: String,
+    pub info_hash: String,
+    pub output_folder: PathBuf,
+    pub file_paths: Vec<PathBuf>,
+}
+
 impl LibrqbitEngine {
     pub async fn start(config: EngineConfig) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&config.download_dir)?;
@@ -443,7 +450,7 @@ impl LibrqbitEngine {
     }
 
     /// Checks newly finished downloads to stamp `com.apple.quarantine` and fire optional post-download hooks.
-    pub fn drain_newly_finished_for_quarantine(&self) -> Vec<(String, String, PathBuf)> {
+    pub fn drain_newly_finished_for_quarantine(&self) -> Vec<FinishedTorrentInfo> {
         let mut newly_done = Vec::new();
         let Ok(guard) = self.session.try_read() else {
             return newly_done;
@@ -465,7 +472,29 @@ impl LibrqbitEngine {
                 if !entry.quarantine_stamped {
                     entry.quarantine_stamped = true;
                     let name = h.name().unwrap_or_else(|| hash.clone());
-                    newly_done.push((name, hash, h.output_folder().to_path_buf()));
+                    let out_folder = h.output_folder().to_path_buf();
+                    let only_files = h.only_files();
+                    let file_paths = h
+                        .with_metadata(|m| {
+                            m.file_infos
+                                .iter()
+                                .enumerate()
+                                .filter(|(idx, _)| {
+                                    only_files
+                                        .as_ref()
+                                        .map(|sel| sel.contains(idx))
+                                        .unwrap_or(true)
+                                })
+                                .map(|(_, fi)| out_folder.join(&fi.relative_filename))
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    newly_done.push(FinishedTorrentInfo {
+                        name,
+                        info_hash: hash,
+                        output_folder: out_folder,
+                        file_paths,
+                    });
                 }
             }
         }

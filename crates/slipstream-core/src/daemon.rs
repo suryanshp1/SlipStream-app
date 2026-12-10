@@ -11,6 +11,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    os::unix::io::AsRawFd,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU16, Ordering},
@@ -45,7 +46,7 @@ use crate::{
         SearchQueryRequest, SearchResponse, SearchResultItem, SearchStreamEvent,
         TorznabIndexerConfig,
     },
-    security::stamp_quarantine_tree,
+    security::stamp_quarantine_paths,
     services::{start_localhost_http_server, start_unix_socket_server},
 };
 
@@ -155,11 +156,70 @@ pub struct TelemetrySnapshot {
     pub dns_warning: Option<String>,
     pub power_disk: PowerAndDiskStatus,
     pub localhost_http_port: u16,
+    #[serde(default)]
+    pub viewport_start: usize,
     pub torrents: Vec<TorrentSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonUiEvent {
+    FocusWindow,
+    OpenInput(String),
+}
+
+/// Normalizes a `magnet:`, `slipstream:`, `file://`, or `.torrent` filesystem argument into a
+/// clean intake target string (`magnet:...`, `https://...`, or `/path/to/file.torrent`).
+pub fn normalize_open_target(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("magnet:") || lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(trimmed.to_string());
+    }
+    if lower.starts_with("slipstream://") {
+        if let Ok(parsed) = url::Url::parse(trimmed) {
+            if let Some((_, val)) = parsed
+                .query_pairs()
+                .find(|(k, _)| matches!(k.as_ref(), "url" | "uri" | "magnet" | "target"))
+            {
+                let inner = val.trim();
+                if !inner.is_empty() {
+                    return Some(inner.to_string());
+                }
+            }
+            let rest = trimmed.trim_start_matches("slipstream://").trim_start_matches('/');
+            if rest.to_ascii_lowercase().starts_with("magnet:") {
+                return Some(rest.to_string());
+            }
+        }
+        return None;
+    }
+    if lower.starts_with("file://") {
+        if let Ok(parsed) = url::Url::parse(trimmed) {
+            if let Ok(path) = parsed.to_file_path() {
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("torrent"))
+                {
+                    return Some(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+        return None;
+    }
+    if lower.ends_with(".torrent") {
+        return Some(trimmed.to_string());
+    }
+    None
 }
 
 pub struct SlipstreamDaemon {
     app_data_dir: PathBuf,
+    _lock_file: std::fs::File,
+    ui_events: tokio::sync::broadcast::Sender<DaemonUiEvent>,
     settings: RwLock<AppSettings>,
     engine: Arc<LibrqbitEngine>,
     power_mgr: PowerAssertionManager,
@@ -177,6 +237,7 @@ pub struct SlipstreamDaemon {
         HashMap<String, Arc<tokio::sync::watch::Sender<Option<SearchResponse>>>>,
     >,
     stream_token: String,
+    qbit_token: String,
     http_port: AtomicU16,
     low_disk_auto_paused: AtomicBool,
     auto_paused_seeding: RwLock<HashSet<String>>,
@@ -196,6 +257,23 @@ impl SlipstreamDaemon {
                 .join("com.slipstream.app")
         });
         std::fs::create_dir_all(&data_dir)?;
+
+        // Acquire an exclusive non-blocking flock so two daemon processes never share session.json or clobber ipc.sock.
+        let lock_path = data_dir.join("daemon.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            bail!(
+                "Another Slipstream daemon instance is already running for {:?} ({})",
+                data_dir,
+                err
+            );
+        }
 
         let settings_file = data_dir.join("settings.json");
         let mut settings: AppSettings = if settings_file.exists() {
@@ -238,10 +316,13 @@ impl SlipstreamDaemon {
             LibrqbitEngine::start(engine_cfg).await?
         };
 
-        // Generate 256-bit random capability token for HTTP 206 localhost stream SSRF protection
+        // Generate distinct 256-bit random tokens: stream_token for HTTP 206 media URLs,
+        // qbit_token for /api/v2/auth/login SID cookies so *arr clients never learn stream_token.
         let mut tok_bytes = [0u8; 32];
         rand::rng().fill_bytes(&mut tok_bytes);
         let stream_token = hex::encode(tok_bytes);
+        rand::rng().fill_bytes(&mut tok_bytes);
+        let qbit_token = hex::encode(tok_bytes);
 
         let pm = PowerAssertionManager::new();
         let initial_pd = evaluate_guards(
@@ -258,8 +339,12 @@ impl SlipstreamDaemon {
         default_cats.insert("movies".to_string(), String::new());
         default_cats.insert("linux".to_string(), String::new());
 
+        let (ui_events, _) = tokio::sync::broadcast::channel(32);
+
         let daemon = Arc::new(Self {
             app_data_dir: data_dir.clone(),
+            _lock_file: lock_file,
+            ui_events,
             settings: RwLock::new(settings.clone()),
             engine,
             power_mgr: pm,
@@ -275,6 +360,7 @@ impl SlipstreamDaemon {
             search_pool: Arc::new(SearchHttpPool::new()),
             search_inflight: tokio::sync::Mutex::new(HashMap::new()),
             stream_token,
+            qbit_token,
             http_port: AtomicU16::new(settings.localhost_http_port),
             low_disk_auto_paused: AtomicBool::new(false),
             auto_paused_seeding: RwLock::new(HashSet::new()),
@@ -341,6 +427,18 @@ impl SlipstreamDaemon {
 
     pub fn stream_token(&self) -> &str {
         &self.stream_token
+    }
+
+    pub fn qbit_token(&self) -> &str {
+        &self.qbit_token
+    }
+
+    pub fn subscribe_ui_events(&self) -> tokio::sync::broadcast::Receiver<DaemonUiEvent> {
+        self.ui_events.subscribe()
+    }
+
+    pub fn emit_ui_event(&self, event: DaemonUiEvent) {
+        let _ = self.ui_events.send(event);
     }
 
     pub fn http_port(&self) -> u16 {
@@ -853,19 +951,25 @@ impl SlipstreamDaemon {
                     us.push_back(up_sum);
                 }
 
-                // 2. Stamp com.apple.quarantine on newly completed torrents + fire post-download hook
+                // 2. Stamp com.apple.quarantine strictly on newly completed torrent files + fire post-download hook
                 let newly_finished = daemon.engine.drain_newly_finished_for_quarantine();
                 if !newly_finished.is_empty() {
                     let hook = daemon.settings.read().post_download_hook.clone();
-                    for (name, hash, folder) in newly_finished {
-                        let folder_cl = folder.clone();
+                    for item in newly_finished {
+                        let paths = item.file_paths.clone();
                         tokio::task::spawn_blocking(move || {
-                            let _ = stamp_quarantine_tree(&folder_cl);
+                            let _ = stamp_quarantine_paths(&paths);
                         });
                         if let Some(ref script) = hook {
                             let sc = script.clone();
                             tokio::spawn(async move {
-                                run_post_download_hook(&sc, &name, &hash, &folder).await;
+                                run_post_download_hook(
+                                    &sc,
+                                    &item.name,
+                                    &item.info_hash,
+                                    &item.output_folder,
+                                )
+                                .await;
                             });
                         }
                     }
@@ -968,12 +1072,12 @@ impl SlipstreamDaemon {
             }
         }
 
-        let sliced = if let Some((start, end)) = viewport_range {
+        let (viewport_start, sliced) = if let Some((start, end)) = viewport_range {
             let s = start.min(all.len());
             let e = end.min(all.len()).max(s);
-            all[s..e].to_vec()
+            (s, all[s..e].to_vec())
         } else {
-            all
+            (0, all)
         };
 
         let alt_speed_engaged = {
@@ -996,6 +1100,7 @@ impl SlipstreamDaemon {
             dns_warning: self.dns_warning.read().clone(),
             power_disk: self.last_power_disk.read().clone(),
             localhost_http_port: self.http_port(),
+            viewport_start,
             torrents: sliced,
         }
     }
@@ -1245,6 +1350,18 @@ mod tests {
     async fn test_daemon_search_structured_fails_closed_when_vpn_killswitch_halted() {
         let tmp_dir = std::env::temp_dir().join(format!("slp-search-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_dir).unwrap();
+        let mut init_cfg = AppSettings::default_for_home();
+        init_cfg.listen_port = 0;
+        init_cfg.localhost_http_port = 0;
+        init_cfg.enable_dht = false;
+        init_cfg.enable_lsd = false;
+        init_cfg.enable_upnp = false;
+        init_cfg.download_dir = tmp_dir.join("dl").to_string_lossy().into_owned();
+        std::fs::write(
+            tmp_dir.join("settings.json"),
+            serde_json::to_string_pretty(&init_cfg).unwrap(),
+        )
+        .unwrap();
 
         let daemon = SlipstreamDaemon::boot(Some(tmp_dir.clone())).await.unwrap();
         let mut cfg = daemon.settings();

@@ -45,7 +45,7 @@ use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
 use crate::{
-    daemon::SlipstreamDaemon,
+    daemon::{normalize_open_target, DaemonUiEvent, SlipstreamDaemon},
     engine::{AddRequest, TorrentEngine},
 };
 
@@ -343,7 +343,7 @@ pub async fn launch_external_media_player(
 // qBittorrent Web API v2 Compatibility Layer (Sonarr / Radarr / Prowlarr)
 // ============================================================================
 
-fn check_qbit_enabled(daemon: &SlipstreamDaemon) -> Result<(), Response> {
+fn check_qbit_access(daemon: &SlipstreamDaemon, headers: &HeaderMap) -> Result<(), Response> {
     if !daemon.settings().qbit_api_enabled {
         return Err((
             StatusCode::FORBIDDEN,
@@ -351,32 +351,66 @@ fn check_qbit_enabled(daemon: &SlipstreamDaemon) -> Result<(), Response> {
         )
             .into_response());
     }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let lower = origin.trim().to_ascii_lowercase();
+        let allowed = lower.starts_with("http://127.0.0.1")
+            || lower.starts_with("http://localhost")
+            || lower.starts_with("http://[::1]");
+        if !allowed {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Cross-origin requests to qBittorrent v2 API are forbidden",
+            )
+                .into_response());
+        }
+    }
     Ok(())
 }
 
-async fn qbit_auth_login(State(daemon): State<Arc<SlipstreamDaemon>>) -> Response {
-    if let Err(r) = check_qbit_enabled(&daemon) {
+async fn qbit_auth_login(
+    State(daemon): State<Arc<SlipstreamDaemon>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_qbit_access(&daemon, &headers) {
         return r;
     }
     Response::builder()
         .status(StatusCode::OK)
         .header(
             header::SET_COOKIE,
-            format!("SID={}; HttpOnly; Path=/; SameSite=Lax", daemon.stream_token()),
+            format!("SID={}; HttpOnly; Path=/; SameSite=Lax", daemon.qbit_token()),
         )
         .body(Body::from("Ok."))
         .unwrap()
 }
 
-async fn qbit_app_version() -> &'static str {
-    "v5.0.0"
+async fn qbit_app_version(
+    State(daemon): State<Arc<SlipstreamDaemon>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_qbit_access(&daemon, &headers) {
+        return r;
+    }
+    "v5.0.0".into_response()
 }
 
-async fn qbit_webapi_version() -> &'static str {
-    "2.11.0"
+async fn qbit_webapi_version(
+    State(daemon): State<Arc<SlipstreamDaemon>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_qbit_access(&daemon, &headers) {
+        return r;
+    }
+    "2.11.0".into_response()
 }
 
-async fn qbit_build_info() -> Json<serde_json::Value> {
+async fn qbit_build_info(
+    State(daemon): State<Arc<SlipstreamDaemon>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_qbit_access(&daemon, &headers) {
+        return r;
+    }
     Json(serde_json::json!({
         "bitness": 64,
         "libtorrent": "2.0.11.0",
@@ -385,13 +419,26 @@ async fn qbit_build_info() -> Json<serde_json::Value> {
         "zlib": "1.3.1",
         "slipstream": "1.0.0"
     }))
+    .into_response()
 }
 
-async fn qbit_default_save_path(State(daemon): State<Arc<SlipstreamDaemon>>) -> String {
-    daemon.settings().download_dir
+async fn qbit_default_save_path(
+    State(daemon): State<Arc<SlipstreamDaemon>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_qbit_access(&daemon, &headers) {
+        return r;
+    }
+    daemon.settings().download_dir.into_response()
 }
 
-async fn qbit_preferences(State(daemon): State<Arc<SlipstreamDaemon>>) -> Json<serde_json::Value> {
+async fn qbit_preferences(
+    State(daemon): State<Arc<SlipstreamDaemon>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_qbit_access(&daemon, &headers) {
+        return r;
+    }
     let s = daemon.settings();
     Json(serde_json::json!({
         "save_path": s.download_dir,
@@ -420,6 +467,7 @@ async fn qbit_preferences(State(daemon): State<Arc<SlipstreamDaemon>>) -> Json<s
         "max_seeding_time_enabled": false,
         "max_seeding_time": -1
     }))
+    .into_response()
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -430,9 +478,10 @@ struct QbitInfoQuery {
 
 async fn qbit_torrents_info(
     State(daemon): State<Arc<SlipstreamDaemon>>,
+    headers: HeaderMap,
     Query(q): Query<QbitInfoQuery>,
 ) -> Response {
-    if let Err(r) = check_qbit_enabled(&daemon) {
+    if let Err(r) = check_qbit_access(&daemon, &headers) {
         return r;
     }
     let filter_hashes: Option<Vec<String>> = q.hashes.map(|h| {
@@ -501,9 +550,10 @@ struct QbitHashQuery {
 
 async fn qbit_torrents_files(
     State(daemon): State<Arc<SlipstreamDaemon>>,
+    headers: HeaderMap,
     Query(q): Query<QbitHashQuery>,
 ) -> Response {
-    if let Err(r) = check_qbit_enabled(&daemon) {
+    if let Err(r) = check_qbit_access(&daemon, &headers) {
         return r;
     }
     match daemon.engine().inspect_torrent(&q.hash).await {
@@ -535,9 +585,10 @@ async fn qbit_torrents_files(
 
 async fn qbit_torrents_properties(
     State(daemon): State<Arc<SlipstreamDaemon>>,
+    headers: HeaderMap,
     Query(q): Query<QbitHashQuery>,
 ) -> Response {
-    if let Err(r) = check_qbit_enabled(&daemon) {
+    if let Err(r) = check_qbit_access(&daemon, &headers) {
         return r;
     }
     let list = daemon.engine().list_torrents().await;
@@ -562,7 +613,13 @@ async fn qbit_torrents_properties(
     }
 }
 
-async fn qbit_categories(State(daemon): State<Arc<SlipstreamDaemon>>) -> Json<serde_json::Value> {
+async fn qbit_categories(
+    State(daemon): State<Arc<SlipstreamDaemon>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = check_qbit_access(&daemon, &headers) {
+        return r;
+    }
     let cats = daemon.categories();
     let mut obj = serde_json::Map::new();
     let default_dir = daemon.settings().download_dir;
@@ -575,7 +632,7 @@ async fn qbit_categories(State(daemon): State<Arc<SlipstreamDaemon>>) -> Json<se
             }),
         );
     }
-    Json(serde_json::Value::Object(obj))
+    Json(serde_json::Value::Object(obj)).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -587,9 +644,10 @@ struct CreateCatForm {
 
 async fn qbit_create_category(
     State(daemon): State<Arc<SlipstreamDaemon>>,
+    headers: HeaderMap,
     Form(form): Form<CreateCatForm>,
 ) -> Response {
-    if let Err(r) = check_qbit_enabled(&daemon) {
+    if let Err(r) = check_qbit_access(&daemon, &headers) {
         return r;
     }
     daemon.upsert_category(form.category, form.save_path);
@@ -598,9 +656,10 @@ async fn qbit_create_category(
 
 async fn qbit_torrents_add(
     State(daemon): State<Arc<SlipstreamDaemon>>,
+    headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
-    if let Err(r) = check_qbit_enabled(&daemon) {
+    if let Err(r) = check_qbit_access(&daemon, &headers) {
         return r;
     }
     let mut urls_text = String::new();
@@ -711,9 +770,10 @@ struct HashesForm {
 
 async fn qbit_torrents_pause(
     State(daemon): State<Arc<SlipstreamDaemon>>,
+    headers: HeaderMap,
     Form(form): Form<HashesForm>,
 ) -> Response {
-    if let Err(r) = check_qbit_enabled(&daemon) {
+    if let Err(r) = check_qbit_access(&daemon, &headers) {
         return r;
     }
     if form.hashes == "all" {
@@ -728,9 +788,10 @@ async fn qbit_torrents_pause(
 
 async fn qbit_torrents_resume(
     State(daemon): State<Arc<SlipstreamDaemon>>,
+    headers: HeaderMap,
     Form(form): Form<HashesForm>,
 ) -> Response {
-    if let Err(r) = check_qbit_enabled(&daemon) {
+    if let Err(r) = check_qbit_access(&daemon, &headers) {
         return r;
     }
     if form.hashes == "all" {
@@ -745,9 +806,10 @@ async fn qbit_torrents_resume(
 
 async fn qbit_torrents_delete(
     State(daemon): State<Arc<SlipstreamDaemon>>,
+    headers: HeaderMap,
     Form(form): Form<HashesForm>,
 ) -> Response {
-    if let Err(r) = check_qbit_enabled(&daemon) {
+    if let Err(r) = check_qbit_access(&daemon, &headers) {
         return r;
     }
     let del_files = form
@@ -755,8 +817,15 @@ async fn qbit_torrents_delete(
         .as_deref()
         .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
         .unwrap_or(false);
-    for h in form.hashes.split('|').filter(|s| !s.is_empty()) {
-        let _ = daemon.engine().delete(h, del_files).await;
+    if form.hashes == "all" {
+        let all = daemon.engine().list_torrents().await;
+        for t in all {
+            let _ = daemon.engine().delete(&t.info_hash, del_files).await;
+        }
+    } else {
+        for h in form.hashes.split('|').filter(|s| !s.is_empty()) {
+            let _ = daemon.engine().delete(h, del_files).await;
+        }
     }
     (StatusCode::OK, "Ok.").into_response()
 }
@@ -793,6 +862,10 @@ pub enum UnixSocketCommand {
         query: String,
         #[serde(default)]
         category: Option<crate::search::SearchCategory>,
+    },
+    FocusWindow,
+    OpenInput {
+        input: String,
     },
 }
 
@@ -944,6 +1017,18 @@ async fn dispatch_unix_command(
                 .await
                 .map(|r| serde_json::to_value(r).unwrap_or_default());
             wrap(res)
+        }
+        UnixSocketCommand::FocusWindow => {
+            daemon.emit_ui_event(DaemonUiEvent::FocusWindow);
+            wrap(Ok(serde_json::json!({ "focused": true })))
+        }
+        UnixSocketCommand::OpenInput { input } => {
+            if let Some(target) = normalize_open_target(&input) {
+                daemon.emit_ui_event(DaemonUiEvent::OpenInput(target.clone()));
+                wrap(Ok(serde_json::json!({ "queued": target })))
+            } else {
+                wrap(Err(anyhow::anyhow!("Unsupported magnet or torrent input")))
+            }
         }
     }
 }

@@ -365,6 +365,14 @@ version = "2"
 [dev-dependencies.pollster]
 version = "1"
 
+[dev-dependencies.rustls]
+version = "0.23"
+features = [
+    "ring",
+    "std",
+]
+default-features = false
+
 [dev-dependencies.tempfile]
 version = "3"
 

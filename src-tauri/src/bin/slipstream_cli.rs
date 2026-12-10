@@ -3,14 +3,28 @@
 //! Powers Terminal automation, Apple Shortcuts, and the Raycast Extension without
 //! waking or allocating `WKWebView` (PRD FR-12).
 
-use std::path::PathBuf;
+use std::{
+    io::{ErrorKind, Write},
+    path::PathBuf,
+};
 
 use slipstream_core::services::{
     default_ipc_socket_path, send_unix_socket_command, UnixSocketCommand,
 };
 
+fn write_stdout_line(text: &str) {
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = writeln!(out, "{text}") {
+        if e.kind() == ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("stdout write error: {e}");
+        std::process::exit(1);
+    }
+}
+
 fn print_usage() {
-    println!(
+    write_stdout_line(
         "Slipstream CLI v1.0.0 — Zero-Footprint macOS BitTorrent Control (100% Free & Ad-Free)
 
 USAGE:
@@ -25,7 +39,7 @@ COMMANDS:
   alt-speed                      Toggle Turtle / Alt-Speed bandwidth limiter
   vpn                            Run live kernel IP_BOUND_IF & macOS Tahoe DNS leak check
   stream <id|hash> [iina|vlc]    Launch HTTP 206 byte-range stream in IINA or VLC
-  search <query>                 Search across all 6 built-in free engines + Torznab/Cardigann"
+  search <query>                 Search across all 12 built-in free engines + Torznab/Cardigann",
     );
 }
 
@@ -123,12 +137,9 @@ async fn main() {
     match send_unix_socket_command(&sock_path, &cmd).await {
         Ok(resp) => {
             if json_mode {
-                println!("{}", serde_json::to_string_pretty(&resp).unwrap_or_default());
+                write_stdout_line(&serde_json::to_string_pretty(&resp).unwrap_or_default());
             } else if resp.ok {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&resp.data).unwrap_or_default()
-                );
+                write_stdout_line(&serde_json::to_string_pretty(&resp.data).unwrap_or_default());
             } else {
                 eprintln!("Daemon Error: {}", resp.error.unwrap_or_default());
                 std::process::exit(1);
