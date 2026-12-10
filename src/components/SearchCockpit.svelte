@@ -467,7 +467,9 @@
                 {#if liveTorrent}
                   <div class="inline-live-capsule mono">
                     <div class="capsule-top">
-                      <span class="capsule-state">{liveTorrent.state.toUpperCase()}</span>
+                      <span class="capsule-state">
+                        {liveTorrent.state === 'paused' && liveTorrent.finished ? 'COMPLETED' : liveTorrent.state.toUpperCase()}
+                      </span>
                       <span>{liveTorrent.progress_pct.toFixed(1)}%</span>
                       {#if liveTorrent.download_speed_bps > 0}
                         <span class="capsule-speed">↓ {formatSpeed(liveTorrent.download_speed_bps)}</span>

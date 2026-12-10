@@ -72,11 +72,25 @@ pub struct AppSettings {
     pub watch_folder: Option<String>,
     pub post_download_hook: Option<String>,
     pub preferred_player: String, // "iina" | "vlc"
+    #[serde(default = "default_stop_seeding_on_complete")]
+    pub stop_seeding_on_complete: bool,
+    #[serde(default)]
+    pub max_seed_ratio_enabled: bool,
+    #[serde(default = "default_max_seed_ratio")]
+    pub max_seed_ratio: f64,
     #[serde(default = "default_builtin_providers")]
     pub builtin_providers: Vec<BuiltinProviderConfig>,
     pub torznab_indexers: Vec<TorznabIndexerConfig>,
     pub cardigann_yamls: Vec<String>,
     pub rss_rules: Vec<RssRule>,
+}
+
+fn default_stop_seeding_on_complete() -> bool {
+    true
+}
+
+fn default_max_seed_ratio() -> f64 {
+    1.0
 }
 
 impl AppSettings {
@@ -105,6 +119,9 @@ impl AppSettings {
             watch_folder: None,
             post_download_hook: None,
             preferred_player: "iina".to_string(),
+            stop_seeding_on_complete: true,
+            max_seed_ratio_enabled: false,
+            max_seed_ratio: 1.0,
             builtin_providers: default_builtin_providers(),
             torznab_indexers: Vec::new(),
             cardigann_yamls: Vec::new(),
@@ -162,6 +179,7 @@ pub struct SlipstreamDaemon {
     stream_token: String,
     http_port: AtomicU16,
     low_disk_auto_paused: AtomicBool,
+    auto_paused_seeding: RwLock<HashSet<String>>,
 }
 
 impl SlipstreamDaemon {
@@ -259,6 +277,7 @@ impl SlipstreamDaemon {
             stream_token,
             http_port: AtomicU16::new(settings.localhost_http_port),
             low_disk_auto_paused: AtomicBool::new(false),
+            auto_paused_seeding: RwLock::new(HashSet::new()),
         });
 
         // Start External Ecosystem Plane: HTTP 206 media server + qBittorrent v2 API + 0600 Unix socket
@@ -398,9 +417,9 @@ impl SlipstreamDaemon {
     }
 
     pub async fn update_settings(&self, updated: AppSettings) -> Result<AppSettings> {
-        let needs_session_rebind = {
+        let (needs_session_rebind, seeding_policy_tightened) = {
             let prev = self.settings.read();
-            prev.vpn_mode != updated.vpn_mode
+            let rebind = prev.vpn_mode != updated.vpn_mode
                 || prev.listen_port != updated.listen_port
                 || prev.encryption_mode != updated.encryption_mode
                 || prev.enable_dht != updated.enable_dht
@@ -409,7 +428,13 @@ impl SlipstreamDaemon {
                 || prev.ipv4_only != updated.ipv4_only
                 || prev.socks5_proxy_url != updated.socks5_proxy_url
                 || prev.download_dir != updated.download_dir
-                || prev.blocklist_url != updated.blocklist_url
+                || prev.blocklist_url != updated.blocklist_url;
+            let tightened = (!prev.stop_seeding_on_complete && updated.stop_seeding_on_complete)
+                || (!prev.max_seed_ratio_enabled && updated.max_seed_ratio_enabled)
+                || (updated.max_seed_ratio_enabled
+                    && prev.max_seed_ratio_enabled
+                    && updated.max_seed_ratio < prev.max_seed_ratio);
+            (rebind, tightened)
         };
 
         {
@@ -439,6 +464,12 @@ impl SlipstreamDaemon {
             self.reconcile_vpn_and_session(true).await;
         } else {
             self.apply_effective_rate_limits().await;
+        }
+
+        if seeding_policy_tightened {
+            self.auto_paused_seeding.write().clear();
+            let torrents = self.engine.list_torrents().await;
+            self.enforce_seeding_policy_with(&torrents).await;
         }
 
         Ok(updated)
@@ -840,6 +871,9 @@ impl SlipstreamDaemon {
                     }
                 }
 
+                // 2b. Enforce seeding completion / ratio cut-off policy (cuts peer connections on finish)
+                daemon.enforce_seeding_policy_with(&torrents).await;
+
                 // 3. Every 15 seconds: Power/Thermal/Disk Guard + Alt-Speed Schedule + Watch Folder
                 if tick_count % 15 == 1 {
                     let settings = daemon.settings();
@@ -965,6 +999,64 @@ impl SlipstreamDaemon {
             torrents: sliced,
         }
     }
+
+    /// Auto-pauses completed seeding torrents according to `stop_seeding_on_complete`
+    /// or `max_seed_ratio_enabled` / `max_seed_ratio`, cutting peer connections immediately.
+    /// Tracks already auto-paused hashes so an explicit user Resume is never overridden.
+    pub async fn enforce_seeding_policy_with(&self, torrents: &[TorrentSummary]) {
+        let settings = self.settings();
+        let to_pause: Vec<String> = {
+            let mut guard = self.auto_paused_seeding.write();
+            let finished_hashes: HashSet<&str> = torrents
+                .iter()
+                .filter(|t| t.finished && t.state != "downloading" && t.state != "checking")
+                .map(|t| t.info_hash.as_str())
+                .collect();
+            guard.retain(|h| finished_hashes.contains(h.as_str()));
+
+            torrents
+                .iter()
+                .filter(|t| should_auto_pause_seeding(t, &settings, &guard))
+                .map(|t| t.info_hash.clone())
+                .collect()
+        };
+
+        for hash in to_pause {
+            match self.engine.pause(&hash).await {
+                Ok(()) => {
+                    info!(
+                        info_hash = %hash,
+                        stop_on_complete = settings.stop_seeding_on_complete,
+                        "Auto-paused completed torrent and severed peer connections"
+                    );
+                    self.auto_paused_seeding.write().insert(hash);
+                }
+                Err(e) => {
+                    warn!(info_hash = %hash, "Failed to auto-pause completed torrent: {e:#}");
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn should_auto_pause_seeding(
+    t: &TorrentSummary,
+    settings: &AppSettings,
+    already_auto_paused: &HashSet<String>,
+) -> bool {
+    if !t.finished || t.state != "seeding" || t.total_bytes == 0 {
+        return false;
+    }
+    if already_auto_paused.contains(&t.info_hash) {
+        return false;
+    }
+    if settings.stop_seeding_on_complete {
+        return true;
+    }
+    if settings.max_seed_ratio_enabled && settings.max_seed_ratio >= 0.0 {
+        return t.ratio >= settings.max_seed_ratio;
+    }
+    false
 }
 
 pub(crate) fn build_search_cache_key(
@@ -1051,11 +1143,102 @@ mod tests {
         let mut val = serde_json::to_value(AppSettings::default_for_home()).unwrap();
         if let Some(obj) = val.as_object_mut() {
             obj.remove("builtin_providers");
+            obj.remove("stop_seeding_on_complete");
+            obj.remove("max_seed_ratio_enabled");
+            obj.remove("max_seed_ratio");
         }
         let legacy_json = serde_json::to_string(&val).unwrap();
         let upgraded: AppSettings = serde_json::from_str(&legacy_json).unwrap();
         assert_eq!(upgraded.builtin_providers.len(), 12);
         assert!(upgraded.builtin_providers.iter().all(|p| p.enabled));
+        assert!(upgraded.stop_seeding_on_complete);
+        assert!(!upgraded.max_seed_ratio_enabled);
+        assert!((upgraded.max_seed_ratio - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_should_auto_pause_seeding_cuts_on_complete_and_respects_manual_resume() {
+        let settings = AppSettings::default_for_home();
+        let mut already = HashSet::new();
+
+        let mut summary = TorrentSummary {
+            id: 1,
+            info_hash: "abc123".to_string(),
+            name: "Sample.mkv".to_string(),
+            state: "downloading".to_string(),
+            is_private: false,
+            is_sequential: false,
+            progress_bytes: 500,
+            total_bytes: 1000,
+            uploaded_bytes: 100,
+            progress_pct: 50.0,
+            ratio: 0.2,
+            download_speed_bps: 1024,
+            upload_speed_bps: 256,
+            eta_secs: Some(5),
+            peers_live: 4,
+            peers_connecting: 0,
+            peers_seen: 10,
+            output_folder: "/tmp".to_string(),
+            finished: false,
+            error: None,
+            category: None,
+            watch_and_purge: false,
+            added_at_unix: 0,
+        };
+
+        // Never cut connections while still downloading.
+        assert!(!should_auto_pause_seeding(&summary, &settings, &already));
+
+        // Once 100% downloaded and seeding, cut connections immediately.
+        summary.state = "seeding".to_string();
+        summary.finished = true;
+        summary.progress_bytes = 1000;
+        summary.progress_pct = 100.0;
+        assert!(should_auto_pause_seeding(&summary, &settings, &already));
+
+        // If the user explicitly resumes after we auto-paused once, do not re-pause.
+        already.insert("abc123".to_string());
+        assert!(!should_auto_pause_seeding(&summary, &settings, &already));
+    }
+
+    #[test]
+    fn test_should_auto_pause_seeding_ratio_limit_when_continuous_seeding_enabled() {
+        let mut settings = AppSettings::default_for_home();
+        settings.stop_seeding_on_complete = false;
+        settings.max_seed_ratio_enabled = true;
+        settings.max_seed_ratio = 1.5;
+        let already = HashSet::new();
+
+        let mut summary = TorrentSummary {
+            id: 2,
+            info_hash: "def456".to_string(),
+            name: "Linux.iso".to_string(),
+            state: "seeding".to_string(),
+            is_private: false,
+            is_sequential: false,
+            progress_bytes: 1000,
+            total_bytes: 1000,
+            uploaded_bytes: 1000,
+            progress_pct: 100.0,
+            ratio: 1.0,
+            download_speed_bps: 0,
+            upload_speed_bps: 4096,
+            eta_secs: Some(0),
+            peers_live: 2,
+            peers_connecting: 0,
+            peers_seen: 20,
+            output_folder: "/tmp".to_string(),
+            finished: true,
+            error: None,
+            category: None,
+            watch_and_purge: false,
+            added_at_unix: 0,
+        };
+
+        assert!(!should_auto_pause_seeding(&summary, &settings, &already));
+        summary.ratio = 1.5;
+        assert!(should_auto_pause_seeding(&summary, &settings, &already));
     }
 
     #[tokio::test]

@@ -223,6 +223,9 @@ export interface AppSettings {
   watch_folder: string | null;
   post_download_hook: string | null;
   preferred_player: string;
+  stop_seeding_on_complete: boolean;
+  max_seed_ratio_enabled: boolean;
+  max_seed_ratio: number;
   builtin_providers: BuiltinProviderConfig[];
   torznab_indexers: TorznabIndexerConfig[];
   cardigann_yamls: string[];

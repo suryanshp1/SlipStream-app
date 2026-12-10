@@ -409,8 +409,14 @@ async fn qbit_preferences(State(daemon): State<Arc<SlipstreamDaemon>>) -> Json<s
         "upnp": s.enable_upnp,
         "dl_limit": s.download_limit_kbps * 1024,
         "up_limit": s.upload_limit_kbps * 1024,
-        "max_ratio_enabled": false,
-        "max_ratio": -1,
+        "max_ratio_enabled": s.stop_seeding_on_complete || s.max_seed_ratio_enabled,
+        "max_ratio": if s.stop_seeding_on_complete {
+            0.0
+        } else if s.max_seed_ratio_enabled {
+            s.max_seed_ratio
+        } else {
+            -1.0
+        },
         "max_seeding_time_enabled": false,
         "max_seeding_time": -1
     }))

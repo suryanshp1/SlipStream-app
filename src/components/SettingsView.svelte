@@ -90,7 +90,23 @@
           <span>IPv4 Only</span>
           <input type="checkbox" bind:checked={settings.ipv4_only} />
         </label>
+        <label class="switch-row" title="Automatically pauses torrent and drops all peer/tracker connections as soon as download hits 100%">
+          <span>Stop Seeding on Download Complete (Cut Connections)</span>
+          <input type="checkbox" bind:checked={settings.stop_seeding_on_complete} />
+        </label>
+        {#if !settings.stop_seeding_on_complete}
+          <label class="switch-row">
+            <span>Stop Seeding at Share Ratio Limit</span>
+            <input type="checkbox" bind:checked={settings.max_seed_ratio_enabled} />
+          </label>
+        {/if}
       </div>
+      {#if !settings.stop_seeding_on_complete && settings.max_seed_ratio_enabled}
+        <label class="field-label">
+          <span>Max Share Ratio (e.g. 1.0 = 100% uploaded)</span>
+          <input class="input-field mono" type="number" step="0.1" min="0" bind:value={settings.max_seed_ratio} />
+        </label>
+      {/if}
     </div>
 
     <!-- MacBook Power, Thermal & SSD Guard -->

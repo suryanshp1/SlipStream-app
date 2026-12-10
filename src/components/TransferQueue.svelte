@@ -123,6 +123,7 @@
               class="status-stripe"
               class:is-downloading={t.state === 'downloading' || t.state === 'checking'}
               class:is-seeding={t.state === 'seeding'}
+              class:is-completed={t.state === 'paused' && t.finished}
               class:is-error={t.state === 'error'}
             ></div>
 
@@ -144,14 +145,15 @@
                 <div
                   class="progress-fill"
                   class:seeding={t.state === 'seeding'}
-                  class:paused={t.state === 'paused'}
+                  class:completed={t.state === 'paused' && t.finished}
+                  class:paused={t.state === 'paused' && !t.finished}
                   class:error={t.state === 'error'}
                   style="width: {Math.min(100, t.progress_pct)}%;"
                 ></div>
               </div>
 
               <div class="row-sub mono">
-                <span class="state-chip">{t.state.toUpperCase()}</span>
+                <span class="state-chip">{t.state === 'paused' && t.finished ? 'COMPLETED' : t.state.toUpperCase()}</span>
                 <span>{t.progress_pct.toFixed(1)}% · {formatBytes(t.progress_bytes)} / {formatBytes(t.total_bytes)}</span>
                 <span class="speed-down">↓ {formatSpeed(t.download_speed_bps)}</span>
                 <span class="speed-up">↑ {formatSpeed(t.upload_speed_bps)}</span>
@@ -276,6 +278,11 @@
     opacity: 1;
   }
 
+  .status-stripe.is-completed {
+    background: var(--accent-emerald);
+    opacity: 0.55;
+  }
+
   .status-stripe.is-error {
     background: var(--accent-crimson);
     opacity: 1;
@@ -320,6 +327,10 @@
   }
   .progress-fill.seeding {
     background: var(--accent-emerald);
+  }
+  .progress-fill.completed {
+    background: var(--accent-emerald);
+    opacity: 0.72;
   }
   .progress-fill.paused {
     background: var(--text-muted);

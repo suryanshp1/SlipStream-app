@@ -390,7 +390,8 @@ impl LibrqbitEngine {
                     ps.seen as usize,
                 )
             } else {
-                (0, 0, None, 0, 0, 0)
+                let eta = if stats.finished { Some(0) } else { None };
+                (0, 0, eta, 0, 0, 0)
             };
 
         let pct = if stats.total_bytes > 0 {
@@ -874,7 +875,7 @@ impl TorrentEngine for LibrqbitEngine {
         let handle = Self::resolve_handle(session, id_or_hash)?;
         // Automatically engage sequential + tail pre-fetch priority window when streaming starts
         handle.shared().set_sequential(true);
-        if handle.live().is_none() {
+        if handle.live().is_none() && !handle.stats().finished {
             let _ = session.unpause(&handle).await;
         }
         let filename = handle
