@@ -1,0 +1,41 @@
+{
+  "$schema": "https://www.raycast.com/schemas/extension.json",
+  "name": "slipstream",
+  "title": "Slipstream BitTorrent",
+  "description": "Control Slipstream macOS BitTorrent transfers, VPN Shield lock, and IINA streaming over zero-footprint Unix socket IPC (100% Free Forever).",
+  "icon": "command-icon.png",
+  "author": "slipstream",
+  "categories": ["Applications", "Media", "Developer Tools"],
+  "license": "Apache-2.0",
+  "commands": [
+    {
+      "name": "transfers",
+      "title": "Manage Transfers & Stream in IINA",
+      "description": "View live speeds, VPN Shield status, pause/resume, or stream in IINA without waking WebView",
+      "mode": "view"
+    },
+    {
+      "name": "add-magnet",
+      "title": "Add Magnet or Torrent URL",
+      "description": "Instantly enqueue a magnet link into Slipstream over Unix domain socket",
+      "mode": "no-view",
+      "arguments": [
+        {
+          "name": "magnet",
+          "placeholder": "magnet:?xt=urn:btih:...",
+          "type": "text",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "vpn-lock-check",
+      "title": "Verify VPN Kernel Lock (IP_BOUND_IF)",
+      "description": "Verify active utun binding and macOS Tahoe DNS leak protection",
+      "mode": "no-view"
+    }
+  ],
+  "dependencies": {
+    "@raycast/api": "^1.84.0"
+  }
+}

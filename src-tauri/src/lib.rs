@@ -1,0 +1,616 @@
+//! Slipstream macOS Tauri v2 Application Shell.
+//!
+//! Enforces PRD Section 4.2 & 4.4 Performance Rules:
+//! - **Four-Path Communication Contract**:
+//!   1. Control Plane (`#[tauri::command]`) — typed low-frequency actions only.
+//!   2. Real-Time Telemetry Plane (`tauri::ipc::Channel`) — 4 Hz (250 ms) viewport-scoped delta stream;
+//!      halts serialization completely (0% UI CPU) when window closes.
+//!   3. Binary Asset Plane (`slipstream-asset://`) — async off-thread asset protocol.
+//!   4. External Ecosystem Plane (`127.0.0.1` axum HTTP 206 + `0600` Unix domain socket).
+//! - **True Zero-Footprint Background Mode**:
+//!   - Closing the main window allows Tauri/WebKit to **destroy** `WKWebView` completely while
+//!     `RunEvent::ExitRequested { api.prevent_exit() }` keeps the Rust Tokio daemon & Menu Bar HUD alive.
+//!   - Launching with `--headless` / Login Items creates zero `WKWebView` (eliminating WebKit's
+//!     8–80s hidden-window first-frame stall).
+
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+use parking_lot::RwLock;
+use slipstream_core::{
+    search::{SearchQueryRequest, SearchResponse, SearchResultItem},
+    services::{launch_external_media_player, StreamLaunchResult},
+    AddRequest, AppSettings, IntakePreview, NetworkInterfaceInfo, NetworkTransparencyReport,
+    ShieldStatus, SlipstreamDaemon, TelemetrySnapshot, TorrentEngine, TorrentInspectorDetail,
+    TorrentSummary, VpnDiagnostics,
+};
+use tauri::{
+    http::{Response as HttpResponse, StatusCode},
+    image::Image,
+    ipc::Channel,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Manager, RunEvent, State, TitleBarStyle, WebviewUrl, WebviewWindowBuilder,
+};
+use tokio::process::Command;
+use tracing::info;
+
+pub struct AppState {
+    pub daemon: Arc<SlipstreamDaemon>,
+    pub viewport: Arc<RwLock<Option<(usize, usize)>>>,
+    pub telemetry_cancel: Arc<AtomicBool>,
+}
+
+fn format_speed_short(bps: u64) -> String {
+    if bps == 0 {
+        return "0 KB/s".to_string();
+    }
+    let kib = bps as f64 / 1024.0;
+    if kib < 1024.0 {
+        format!("{:.0} KB/s", kib)
+    } else {
+        format!("{:.1} MB/s", kib / 1024.0)
+    }
+}
+
+pub fn create_or_focus_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+        return;
+    }
+
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Slipstream")
+        .inner_size(1220.0, 780.0)
+        .min_inner_size(920.0, 580.0)
+        .center()
+        .title_bar_style(TitleBarStyle::Overlay)
+        .hidden_title(true);
+
+    match builder.build() {
+        Ok(w) => {
+            let _ = w.set_focus();
+            info!("Created and focused WKWebView main window");
+        }
+        Err(e) => {
+            tracing::error!("Failed to create main window: {e}");
+        }
+    }
+}
+
+// ============================================================================
+// 1. Control Plane Commands (`#[tauri::command]`)
+// ============================================================================
+
+#[tauri::command]
+async fn subscribe_telemetry(
+    state: State<'_, AppState>,
+    on_event: Channel<TelemetrySnapshot>,
+) -> Result<(), String> {
+    // Signal any prior loop to terminate, then start fresh 4 Hz (250 ms) stream
+    state.telemetry_cancel.store(true, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    let daemon = state.daemon.clone();
+    let viewport = state.viewport.clone();
+    let global_cancel = state.telemetry_cancel.clone();
+    global_cancel.store(false, Ordering::Relaxed);
+
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            ticker.tick().await;
+            if cancel.load(Ordering::Relaxed) || global_cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let vp = *viewport.read();
+            let snap = daemon.build_telemetry_snapshot(vp).await;
+            if on_event.send(snap).is_err() {
+                // WKWebView closed / destroyed — immediately halt serialization (0% UI CPU)
+                info!("WKWebView telemetry channel closed — halting 4 Hz serialization (0% UI CPU)");
+                break;
+            }
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+fn set_viewport_window(state: State<'_, AppState>, start: usize, end: usize) {
+    *state.viewport.write() = Some((start, end));
+}
+
+#[tauri::command]
+async fn preview_intake(
+    state: State<'_, AppState>,
+    req: AddRequest,
+) -> Result<IntakePreview, String> {
+    state
+        .daemon
+        .engine()
+        .preview_intake(&req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_torrent(
+    state: State<'_, AppState>,
+    req: AddRequest,
+) -> Result<TorrentSummary, String> {
+    state
+        .daemon
+        .engine()
+        .add_torrent(req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn inspect_torrent(
+    state: State<'_, AppState>,
+    id_or_hash: String,
+) -> Result<TorrentInspectorDetail, String> {
+    state
+        .daemon
+        .engine()
+        .inspect_torrent(&id_or_hash)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pause_torrent(state: State<'_, AppState>, id_or_hash: String) -> Result<(), String> {
+    state
+        .daemon
+        .engine()
+        .pause(&id_or_hash)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn resume_torrent(state: State<'_, AppState>, id_or_hash: String) -> Result<(), String> {
+    state
+        .daemon
+        .engine()
+        .resume(&id_or_hash)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pause_all(state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .daemon
+        .engine()
+        .pause_all()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn resume_all(state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .daemon
+        .engine()
+        .resume_all()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_torrent(
+    state: State<'_, AppState>,
+    id_or_hash: String,
+    delete_files: bool,
+) -> Result<(), String> {
+    state
+        .daemon
+        .engine()
+        .delete(&id_or_hash, delete_files)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn set_sequential(
+    state: State<'_, AppState>,
+    id_or_hash: String,
+    sequential: bool,
+) -> Result<(), String> {
+    state
+        .daemon
+        .engine()
+        .set_sequential(&id_or_hash, sequential)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_selected_files(
+    state: State<'_, AppState>,
+    id_or_hash: String,
+    files: Vec<usize>,
+) -> Result<(), String> {
+    state
+        .daemon
+        .engine()
+        .update_selected_files(&id_or_hash, files)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn stream_torrent(
+    state: State<'_, AppState>,
+    id_or_hash: String,
+    file_index: Option<usize>,
+    player: Option<String>,
+    watch_and_purge: bool,
+) -> Result<StreamLaunchResult, String> {
+    let pref = player.or_else(|| Some(state.daemon.settings().preferred_player));
+    launch_external_media_player(
+        state.daemon.clone(),
+        &id_or_hash,
+        file_index,
+        pref.as_deref(),
+        watch_and_purge,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn reveal_in_finder(path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    if p.is_file() {
+        Command::new("/usr/bin/open")
+            .args(["-R", &path])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    } else {
+        Command::new("/usr/bin/open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn quicklook_preview(path: String) -> Result<(), String> {
+    Command::new("/usr/bin/qlmanage")
+        .args(["-p", &path])
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> AppSettings {
+    state.daemon.settings()
+}
+
+#[tauri::command]
+async fn save_settings(
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
+    state
+        .daemon
+        .update_settings(settings)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn toggle_alt_speed(state: State<'_, AppState>) -> Result<bool, String> {
+    Ok(state.daemon.toggle_alt_speed().await)
+}
+
+#[tauri::command]
+fn list_network_interfaces(state: State<'_, AppState>) -> Result<Vec<NetworkInterfaceInfo>, String> {
+    state.daemon.list_interfaces().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_vpn_leak_test(state: State<'_, AppState>) -> Result<VpnDiagnostics, String> {
+    Ok(state.daemon.run_vpn_diagnostics().await)
+}
+
+#[tauri::command]
+async fn search_indexers(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<SearchResultItem>, String> {
+    Ok(state.daemon.search(&query).await)
+}
+
+#[tauri::command]
+async fn search_torrents(
+    state: State<'_, AppState>,
+    req: SearchQueryRequest,
+) -> Result<SearchResponse, String> {
+    state
+        .daemon
+        .search_structured(req)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_network_transparency(state: State<'_, AppState>) -> NetworkTransparencyReport {
+    state.daemon.network_transparency_report()
+}
+
+// ============================================================================
+// Application Entrypoint, Custom URI Protocol, Menu Bar HUD & Zero-Footprint Lifecycle
+// ============================================================================
+
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,librqbit=warn")),
+        )
+        .init();
+
+    let headless_boot = std::env::args().any(|a| a == "--headless" || a == "--background");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Failed to start Tokio runtime");
+
+    let daemon = rt
+        .block_on(SlipstreamDaemon::boot(None))
+        .expect("Failed to initialize Slipstream daemon");
+
+    tauri::async_runtime::set(rt.handle().clone());
+
+    let daemon_for_tray = daemon.clone();
+
+    let app = tauri::Builder::default()
+        // 3. Binary Asset Plane (`slipstream-asset://`) — serves local media thumbnails / previews off JS thread
+        .register_asynchronous_uri_scheme_protocol("slipstream-asset", move |_ctx, request, responder| {
+            let uri_path = request.uri().path().trim_start_matches('/').to_string();
+            let decoded = urlencoding::decode(&uri_path)
+                .map(|c| c.into_owned())
+                .unwrap_or(uri_path);
+            tauri::async_runtime::spawn(async move {
+                match tokio::fs::read(&decoded).await {
+                    Ok(bytes) => {
+                        let resp = HttpResponse::builder()
+                            .status(StatusCode::OK)
+                            .header("Access-Control-Allow-Origin", "*")
+                            .body(bytes)
+                            .unwrap();
+                        responder.respond(resp);
+                    }
+                    Err(_) => {
+                        let resp = HttpResponse::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Vec::new())
+                            .unwrap();
+                        responder.respond(resp);
+                    }
+                }
+            });
+        })
+        .manage(AppState {
+            daemon: daemon.clone(),
+            viewport: Arc::new(RwLock::new(None)),
+            telemetry_cancel: Arc::new(AtomicBool::new(false)),
+        })
+        .setup(move |app| {
+            setup_macos_menu_bar_tray(app.handle(), daemon_for_tray.clone())?;
+
+            // Rule 2 (PRD Section 4.4): Never initialize a hidden WebView!
+            // Create main window ONLY on interactive launch; skip completely on `--headless` login boot.
+            if !headless_boot {
+                create_or_focus_main_window(app.handle());
+            } else {
+                info!("Headless Login-Item boot: zero WKWebView allocated (<25 MB Menu Bar mode)");
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            subscribe_telemetry,
+            set_viewport_window,
+            preview_intake,
+            add_torrent,
+            inspect_torrent,
+            pause_torrent,
+            resume_torrent,
+            pause_all,
+            resume_all,
+            delete_torrent,
+            set_sequential,
+            update_selected_files,
+            stream_torrent,
+            reveal_in_finder,
+            quicklook_preview,
+            get_settings,
+            save_settings,
+            toggle_alt_speed,
+            list_network_interfaces,
+            run_vpn_leak_test,
+            search_indexers,
+            search_torrents,
+            get_network_transparency,
+        ])
+        .build(tauri::generate_context!())
+        .expect("Error building Slipstream Tauri application");
+
+    let should_really_quit = Arc::new(AtomicBool::new(false));
+    let quit_flag_ref = should_really_quit.clone();
+
+    // Store quit flag in app state so Tray "Quit Slipstream" menu item can trigger clean exit
+    app.manage(QuitFlag(quit_flag_ref));
+
+    app.run(move |app_handle, event| match event {
+        // Rule 1 (PRD Section 4.4): True Zero-Footprint Background Mode!
+        // When the user closes the last window, WKWebView is completely destroyed (~60 MiB freed),
+        // while `api.prevent_exit()` keeps the Rust BitTorrent daemon & Menu Bar HUD running.
+        RunEvent::ExitRequested { api, .. } => {
+            let quit = app_handle
+                .try_state::<QuitFlag>()
+                .map(|q| q.0.load(Ordering::Relaxed))
+                .unwrap_or(false);
+            if !quit {
+                api.prevent_exit();
+                info!("Main window destroyed — Slipstream running in Zero-Footprint Menu Bar mode");
+            }
+        }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } => {
+            if !has_visible_windows {
+                create_or_focus_main_window(app_handle);
+            }
+        }
+        _ => {}
+    });
+}
+
+struct QuitFlag(Arc<AtomicBool>);
+
+fn setup_macos_menu_bar_tray(
+    app: &AppHandle,
+    daemon: Arc<SlipstreamDaemon>,
+) -> tauri::Result<()> {
+    let open_item = MenuItem::with_id(app, "open_window", "Open Slipstream", true, None::<&str>)?;
+    let vpn_item = MenuItem::with_id(
+        app,
+        "vpn_hud",
+        "VPN Shield: Unlocked (Standard Routing)",
+        false,
+        None::<&str>,
+    )?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let pause_all_item = MenuItem::with_id(app, "pause_all", "Pause All Transfers", true, None::<&str>)?;
+    let resume_all_item = MenuItem::with_id(app, "resume_all", "Resume All Transfers", true, None::<&str>)?;
+    let alt_speed_item = MenuItem::with_id(app, "toggle_alt", "Toggle Turtle / Alt-Speed", true, None::<&str>)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "quit_app", "Quit Slipstream", true, None::<&str>)?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &open_item,
+            &vpn_item,
+            &sep1,
+            &pause_all_item,
+            &resume_all_item,
+            &alt_speed_item,
+            &sep2,
+            &quit_item,
+        ],
+    )?;
+
+    let tray_png = include_bytes!("../icons/tray.png");
+    let icon = Image::from_bytes(tray_png)?;
+
+    let daemon_menu = daemon.clone();
+    let tray = TrayIconBuilder::with_id("slipstream-tray")
+        .icon_templated(icon)
+        .tooltip("Slipstream — Native BitTorrent")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(move |app_handle, ev| match ev.id().as_ref() {
+            "open_window" => {
+                create_or_focus_main_window(app_handle);
+            }
+            "pause_all" => {
+                let d = daemon_menu.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = d.engine().pause_all().await;
+                });
+            }
+            "resume_all" => {
+                let d = daemon_menu.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = d.engine().resume_all().await;
+                });
+            }
+            "toggle_alt" => {
+                let d = daemon_menu.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = d.toggle_alt_speed().await;
+                });
+            }
+            "quit_app" => {
+                if let Some(q) = app_handle.try_state::<QuitFlag>() {
+                    q.0.store(true, Ordering::Relaxed);
+                }
+                app_handle.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray_icon, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                create_or_focus_main_window(tray_icon.app_handle());
+            }
+        })
+        .build(app)?;
+
+    // Ambient Menu Bar live speed + VPN Shield dot updater (every 2s, near-zero CPU)
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            interval.tick().await;
+            let snap = daemon.build_telemetry_snapshot(Some((0, 0))).await;
+            let dot = match snap.shield_status {
+                ShieldStatus::LockedVerified => "🟢",
+                ShieldStatus::RebindingOrWarning => "🟡",
+                ShieldStatus::HaltedBlocked => "🔴",
+                ShieldStatus::Unlocked => "⚪",
+            };
+            let title = if snap.global_download_bps > 0 || snap.global_upload_bps > 0 {
+                format!(
+                    "{} ↓{} ↑{}",
+                    dot,
+                    format_speed_short(snap.global_download_bps),
+                    format_speed_short(snap.global_upload_bps)
+                )
+            } else {
+                dot.to_string()
+            };
+            let _ = tray.set_title(Some(&title));
+
+            let vpn_label = match (snap.shield_status, snap.bound_vpn_interface.as_deref()) {
+                (ShieldStatus::LockedVerified, Some(iface)) => {
+                    format!("🟢 VPN Shield Locked: {} (IP_BOUND_IF)", iface)
+                }
+                (ShieldStatus::RebindingOrWarning, Some(iface)) => {
+                    format!("🟡 VPN Shield Warning on {} (Check DNS)", iface)
+                }
+                (ShieldStatus::HaltedBlocked, _) => {
+                    "🔴 VPN Disconnected — Fail-Closed (0 B/s)".to_string()
+                }
+                _ => "⚪ VPN Shield: Off (Standard Routing)".to_string(),
+            };
+            let _ = vpn_item.set_text(vpn_label);
+        }
+    });
+
+    Ok(())
+}

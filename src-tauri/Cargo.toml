@@ -1,0 +1,35 @@
+[package]
+name = "slipstream"
+version = "1.0.0"
+description = "Slipstream — Native Apple Silicon BitTorrent Client with Zero-Leak Smart VPN Sentinel"
+authors = ["Slipstream Contributors"]
+license = "Apache-2.0"
+edition = "2021"
+default-run = "slipstream"
+
+[lib]
+name = "slipstream_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "slipstream"
+path = "src/main.rs"
+
+[[bin]]
+name = "slipstream-cli"
+path = "src/bin/slipstream_cli.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow = "1"
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+slipstream-core = { path = "../crates/slipstream-core" }
+tauri = { version = "2", features = ["tray-icon", "macos-private-api", "image-png"] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+urlencoding = "2"

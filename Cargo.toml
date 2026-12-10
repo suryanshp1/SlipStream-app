@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/librqbit",
+    "crates/slipstream-mse",
+    "crates/slipstream-net",
+    "crates/slipstream-core",
+    "src-tauri",
+]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

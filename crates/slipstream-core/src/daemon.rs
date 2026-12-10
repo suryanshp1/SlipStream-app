@@ -1,0 +1,817 @@
+//! Persistent Headless-Capable Slipstream Daemon Orchestrator.
+//!
+//! Coordinates:
+//! - `TorrentEngine` (`LibrqbitEngine`)
+//! - Smart VPN Sentinel (`slipstream-net` + `SCDynamicStore` + `NSWorkspaceDidWakeNotification`)
+//! - MacBook Power, Thermal & Low-Disk Guard (`IOPMAssertion` + `statvfs`)
+//! - Download Quarantine & Malware File-Tree Shield (`com.apple.quarantine`)
+//! - Zero-Python Search (Torznab + Cardigann YAML) & RSS / Watch-Folder / Alt-Speed Automation
+//! - 4 Hz Viewport-Scoped Delta Telemetry Snapshots (`tauri::ipc::Channel`)
+//! - Zero Paywalls, Zero Ads, Zero Telemetry (100% Free Forever).
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU16, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{bail, Result};
+use base64::Engine;
+use librqbit::EncryptionMode;
+use parking_lot::RwLock;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use slipstream_net::{
+    inspect_macos_dns, list_network_interfaces, resolve_active_vpn_interface,
+    run_leak_diagnostics, spawn_network_and_wake_monitors, NetworkInterfaceInfo, SentinelEvent,
+    ShieldStatus, VpnDiagnostics, VpnMode,
+};
+use tracing::{info, warn};
+
+use crate::{
+    automation::{
+        evaluate_rss_rule, run_post_download_hook, scan_watch_folder, AltSpeedSchedule, RssRule,
+    },
+    engine::{AddRequest, EngineConfig, LibrqbitEngine, TorrentEngine, TorrentSummary},
+    power::{evaluate_guards, PowerAndDiskStatus, PowerAssertionManager, PowerDiskConfig},
+    search::{
+        deduplicate_and_rank_results, default_builtin_providers, reconcile_builtin_providers,
+        search_all_sources, BuiltinProviderConfig, SearchQueryRequest, SearchResponse,
+        SearchResultItem, TorznabIndexerConfig,
+    },
+    security::stamp_quarantine_tree,
+    services::{start_localhost_http_server, start_unix_socket_server},
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub download_dir: String,
+    pub listen_port: u16,
+    pub localhost_http_port: u16,
+    pub vpn_mode: VpnMode,
+    pub encryption_mode: EncryptionMode,
+    pub enable_dht: bool,
+    pub enable_lsd: bool,
+    pub enable_upnp: bool,
+    pub ipv4_only: bool,
+    pub socks5_proxy_url: Option<String>,
+    pub blocklist_url: Option<String>,
+    pub peer_limit: usize,
+    pub download_limit_kbps: u64,
+    pub upload_limit_kbps: u64,
+    pub alt_speed_manual_active: bool,
+    pub alt_speed_schedule: AltSpeedSchedule,
+    pub power_disk: PowerDiskConfig,
+    pub qbit_api_enabled: bool,
+    pub watch_folder: Option<String>,
+    pub post_download_hook: Option<String>,
+    pub preferred_player: String, // "iina" | "vlc"
+    #[serde(default = "default_builtin_providers")]
+    pub builtin_providers: Vec<BuiltinProviderConfig>,
+    pub torznab_indexers: Vec<TorznabIndexerConfig>,
+    pub cardigann_yamls: Vec<String>,
+    pub rss_rules: Vec<RssRule>,
+}
+
+impl AppSettings {
+    pub fn default_for_home() -> Self {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        let downloads = PathBuf::from(&home).join("Downloads");
+        Self {
+            download_dir: downloads.to_string_lossy().into_owned(),
+            listen_port: 51413,
+            localhost_http_port: 51414,
+            vpn_mode: VpnMode::Off,
+            encryption_mode: EncryptionMode::Prefer,
+            enable_dht: true,
+            enable_lsd: true,
+            enable_upnp: true,
+            ipv4_only: false,
+            socks5_proxy_url: None,
+            blocklist_url: None,
+            peer_limit: 128,
+            download_limit_kbps: 0,
+            upload_limit_kbps: 0,
+            alt_speed_manual_active: false,
+            alt_speed_schedule: AltSpeedSchedule::default(),
+            power_disk: PowerDiskConfig::default(),
+            qbit_api_enabled: true,
+            watch_folder: None,
+            post_download_hook: None,
+            preferred_player: "iina".to_string(),
+            builtin_providers: default_builtin_providers(),
+            torznab_indexers: Vec::new(),
+            cardigann_yamls: Vec::new(),
+            rss_rules: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkTransparencyReport {
+    pub analytics_or_telemetry_endpoints: Vec<String>,
+    pub ad_networks_or_paywalls: Vec<String>,
+    pub outbound_non_bittorrent_summary: Vec<String>,
+}
+
+/// Compact 4 Hz (250 ms) telemetry snapshot streamed over `tauri::ipc::Channel`
+/// strictly while the main window is open (0% serialization overhead in background Menu Bar mode).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetrySnapshot {
+    pub total_torrents: usize,
+    pub active_downloads: usize,
+    pub seeding_count: usize,
+    pub paused_count: usize,
+    pub global_download_bps: u64,
+    pub global_upload_bps: u64,
+    pub down_sparkline: Vec<u64>,
+    pub up_sparkline: Vec<u64>,
+    pub alt_speed_engaged: bool,
+    pub shield_status: ShieldStatus,
+    pub bound_vpn_interface: Option<String>,
+    pub dns_warning: Option<String>,
+    pub power_disk: PowerAndDiskStatus,
+    pub localhost_http_port: u16,
+    pub torrents: Vec<TorrentSummary>,
+}
+
+pub struct SlipstreamDaemon {
+    app_data_dir: PathBuf,
+    settings: RwLock<AppSettings>,
+    engine: Arc<LibrqbitEngine>,
+    power_mgr: PowerAssertionManager,
+    shield_status: RwLock<ShieldStatus>,
+    bound_interface: RwLock<Option<String>>,
+    dns_warning: RwLock<Option<String>>,
+    last_power_disk: RwLock<PowerAndDiskStatus>,
+    down_sparkline: RwLock<VecDeque<u64>>,
+    up_sparkline: RwLock<VecDeque<u64>>,
+    categories: RwLock<HashMap<String, String>>,
+    rss_seen: RwLock<HashSet<String>>,
+    search_cache: RwLock<HashMap<String, (Instant, SearchResponse)>>,
+    stream_token: String,
+    http_port: AtomicU16,
+    low_disk_auto_paused: AtomicBool,
+}
+
+impl SlipstreamDaemon {
+    pub async fn boot(app_data_dir: Option<PathBuf>) -> Result<Arc<Self>> {
+        // Install rustls ring crypto provider once at startup to eliminate macOS ARM64 aws-lc-rs TLS deadlocks (PRD Section 4.3).
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let data_dir = app_data_dir.unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("com.slipstream.app")
+        });
+        std::fs::create_dir_all(&data_dir)?;
+
+        let settings_file = data_dir.join("settings.json");
+        let mut settings: AppSettings = if settings_file.exists() {
+            std::fs::read_to_string(&settings_file)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(AppSettings::default_for_home)
+        } else {
+            let s = AppSettings::default_for_home();
+            let _ = std::fs::write(&settings_file, serde_json::to_string_pretty(&s).unwrap_or_default());
+            s
+        };
+        let reconciled = reconcile_builtin_providers(&settings.builtin_providers);
+        if reconciled != settings.builtin_providers {
+            settings.builtin_providers = reconciled;
+            if let Ok(json) = serde_json::to_string_pretty(&settings) {
+                let _ = std::fs::write(&settings_file, json);
+            }
+        }
+
+        // Resolve initial VPN interface state before opening any BitTorrent socket
+        let (initial_iface, initial_shield, start_halted) =
+            match resolve_active_vpn_interface(&settings.vpn_mode).await {
+                Ok(Some(iface)) => (
+                    Some(iface.name),
+                    ShieldStatus::LockedVerified,
+                    false,
+                ),
+                Ok(None) => (None, ShieldStatus::Unlocked, false),
+                Err(e) => {
+                    warn!("Startup VPN Sentinel fail-closed: {e}");
+                    (None, ShieldStatus::HaltedBlocked, true)
+                }
+            };
+
+        let engine_cfg = Self::make_engine_config(&settings, &data_dir, initial_iface.clone());
+        let engine = if start_halted {
+            LibrqbitEngine::start_halted(engine_cfg)?
+        } else {
+            LibrqbitEngine::start(engine_cfg).await?
+        };
+
+        // Generate 256-bit random capability token for HTTP 206 localhost stream SSRF protection
+        let mut tok_bytes = [0u8; 32];
+        rand::rng().fill_bytes(&mut tok_bytes);
+        let stream_token = hex::encode(tok_bytes);
+
+        let pm = PowerAssertionManager::new();
+        let initial_pd = evaluate_guards(
+            &pm,
+            &settings.power_disk,
+            &PathBuf::from(&settings.download_dir),
+            false,
+        )
+        .await;
+
+        let mut default_cats = HashMap::new();
+        default_cats.insert("tv-sonarr".to_string(), String::new());
+        default_cats.insert("radarr".to_string(), String::new());
+        default_cats.insert("movies".to_string(), String::new());
+        default_cats.insert("linux".to_string(), String::new());
+
+        let daemon = Arc::new(Self {
+            app_data_dir: data_dir.clone(),
+            settings: RwLock::new(settings.clone()),
+            engine,
+            power_mgr: pm,
+            shield_status: RwLock::new(initial_shield),
+            bound_interface: RwLock::new(initial_iface),
+            dns_warning: RwLock::new(None),
+            last_power_disk: RwLock::new(initial_pd),
+            down_sparkline: RwLock::new(VecDeque::from(vec![0; 60])),
+            up_sparkline: RwLock::new(VecDeque::from(vec![0; 60])),
+            categories: RwLock::new(default_cats),
+            rss_seen: RwLock::new(HashSet::new()),
+            search_cache: RwLock::new(HashMap::new()),
+            stream_token,
+            http_port: AtomicU16::new(settings.localhost_http_port),
+            low_disk_auto_paused: AtomicBool::new(false),
+        });
+
+        // Start External Ecosystem Plane: HTTP 206 media server + qBittorrent v2 API + 0600 Unix socket
+        let bound_port = start_localhost_http_server(daemon.clone(), settings.localhost_http_port).await?;
+        daemon.http_port.store(bound_port, Ordering::Relaxed);
+
+        let sock_path = data_dir.join("ipc.sock");
+        if let Err(e) = start_unix_socket_server(daemon.clone(), sock_path.clone()) {
+            warn!(path = ?sock_path, "Could not bind Unix domain socket at data_dir: {e}");
+        }
+
+        // Spawn background watchdogs
+        Self::spawn_vpn_sentinel_loop(daemon.clone());
+        Self::spawn_housekeeping_loop(daemon.clone());
+
+        Ok(daemon)
+    }
+
+    fn make_engine_config(
+        settings: &AppSettings,
+        data_dir: &PathBuf,
+        bind_interface: Option<String>,
+    ) -> EngineConfig {
+        let alt = settings.alt_speed_manual_active || settings.alt_speed_schedule.should_engage_now();
+        let down_kbps = if alt {
+            settings.alt_speed_schedule.alt_download_kbps
+        } else {
+            settings.download_limit_kbps
+        };
+        let up_kbps = if alt {
+            settings.alt_speed_schedule.alt_upload_kbps
+        } else {
+            settings.upload_limit_kbps
+        };
+
+        EngineConfig {
+            download_dir: PathBuf::from(&settings.download_dir),
+            persistence_dir: data_dir.join("session"),
+            bind_interface,
+            listen_port: settings.listen_port,
+            enable_dht: settings.enable_dht,
+            enable_lsd: settings.enable_lsd,
+            enable_upnp: settings.enable_upnp,
+            ipv4_only: settings.ipv4_only,
+            socks5_proxy_url: settings.socks5_proxy_url.clone(),
+            encryption_mode: settings.encryption_mode,
+            download_limit_bps: (down_kbps > 0).then(|| (down_kbps.saturating_mul(1024)) as u32),
+            upload_limit_bps: (up_kbps > 0).then(|| (up_kbps.saturating_mul(1024)) as u32),
+            blocklist_url: settings.blocklist_url.clone(),
+            peer_limit: settings.peer_limit,
+        }
+    }
+
+    pub fn engine(&self) -> &Arc<LibrqbitEngine> {
+        &self.engine
+    }
+
+    pub fn settings(&self) -> AppSettings {
+        self.settings.read().clone()
+    }
+
+    pub fn stream_token(&self) -> &str {
+        &self.stream_token
+    }
+
+    pub fn http_port(&self) -> u16 {
+        self.http_port.load(Ordering::Relaxed)
+    }
+
+    pub fn shield_status(&self) -> ShieldStatus {
+        *self.shield_status.read()
+    }
+
+    pub fn categories(&self) -> HashMap<String, String> {
+        self.categories.read().clone()
+    }
+
+    pub fn upsert_category(&self, name: String, save_path: String) {
+        self.categories.write().insert(name, save_path);
+    }
+
+    pub fn network_transparency_report(&self) -> NetworkTransparencyReport {
+        NetworkTransparencyReport {
+            analytics_or_telemetry_endpoints: Vec::new(),
+            ad_networks_or_paywalls: Vec::new(),
+            outbound_non_bittorrent_summary: vec![
+                "Zero analytics, zero telemetry, zero crash-reporting beacons, zero ad SDKs, zero license servers (100% Free & Open Forever).".to_string(),
+                "VPN Leak Diagnostics (only when manually clicked by user): GET https://api.ipify.org bound to active utun interface.".to_string(),
+                "Built-in public search engines (Knaben, Bitsearch, Torrents-CSV, ApiBay, Nyaa, Internet Archive, SubsPlease, Tokyo Toshokan, DMHY, ACG.RIP, Mikan, FitGirl Repacks — each individually toggleable) + user Torznab / Cardigann / RSS feeds: queried strictly on user search over active IP_BOUND_IF VPN interface or SOCKS5 proxy (fail-closed if kill-switch active).".to_string(),
+            ],
+        }
+    }
+
+    pub fn list_interfaces(&self) -> Result<Vec<NetworkInterfaceInfo>> {
+        list_network_interfaces()
+    }
+
+    pub async fn run_vpn_diagnostics(&self) -> VpnDiagnostics {
+        let mode = self.settings.read().vpn_mode.clone();
+        let diag = run_leak_diagnostics(&mode).await;
+        *self.shield_status.write() = diag.shield_status;
+        *self.dns_warning.write() = diag.dns_report.warning.clone();
+        diag
+    }
+
+    pub async fn toggle_alt_speed(&self) -> bool {
+        let new_state = {
+            let mut s = self.settings.write();
+            s.alt_speed_manual_active = !s.alt_speed_manual_active;
+            self.persist_settings_locked(&s);
+            s.alt_speed_manual_active
+        };
+        self.apply_effective_rate_limits().await;
+        new_state
+    }
+
+    async fn apply_effective_rate_limits(&self) {
+        let (down_bps, up_bps) = {
+            let s = self.settings.read();
+            let alt = s.alt_speed_manual_active || s.alt_speed_schedule.should_engage_now();
+            let d = if alt {
+                s.alt_speed_schedule.alt_download_kbps
+            } else {
+                s.download_limit_kbps
+            };
+            let u = if alt {
+                s.alt_speed_schedule.alt_upload_kbps
+            } else {
+                s.upload_limit_kbps
+            };
+            (
+                (d > 0).then(|| (d.saturating_mul(1024)) as u32),
+                (u > 0).then(|| (u.saturating_mul(1024)) as u32),
+            )
+        };
+        self.engine.update_rate_limits(down_bps, up_bps).await;
+    }
+
+    pub async fn update_settings(&self, updated: AppSettings) -> Result<AppSettings> {
+        let needs_session_rebind = {
+            let prev = self.settings.read();
+            prev.vpn_mode != updated.vpn_mode
+                || prev.listen_port != updated.listen_port
+                || prev.encryption_mode != updated.encryption_mode
+                || prev.enable_dht != updated.enable_dht
+                || prev.enable_lsd != updated.enable_lsd
+                || prev.enable_upnp != updated.enable_upnp
+                || prev.ipv4_only != updated.ipv4_only
+                || prev.socks5_proxy_url != updated.socks5_proxy_url
+                || prev.download_dir != updated.download_dir
+                || prev.blocklist_url != updated.blocklist_url
+        };
+
+        {
+            let mut s = self.settings.write();
+            *s = updated.clone();
+            self.persist_settings_locked(&s);
+        }
+        self.search_cache.write().clear();
+
+        if needs_session_rebind {
+            self.reconcile_vpn_and_session(true).await;
+        } else {
+            self.apply_effective_rate_limits().await;
+        }
+
+        Ok(updated)
+    }
+
+    fn persist_settings_locked(&self, s: &AppSettings) {
+        let path = self.app_data_dir.join("settings.json");
+        if let Ok(json) = serde_json::to_string_pretty(s) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    pub async fn search_structured(&self, req: SearchQueryRequest) -> Result<SearchResponse> {
+        if *self.shield_status.read() == ShieldStatus::HaltedBlocked {
+            bail!(
+                "VPN Sentinel Kill-Switch is active — outbound search blocked to prevent clearnet leak"
+            );
+        }
+
+        let (builtin, torznab, yamls, proxy) = {
+            let s = self.settings.read();
+            let bp = reconcile_builtin_providers(&s.builtin_providers);
+            (
+                bp,
+                s.torznab_indexers.clone(),
+                s.cardigann_yamls.clone(),
+                s.socks5_proxy_url.clone(),
+            )
+        };
+        let bound = self.bound_interface.read().clone();
+
+        let enabled_fp = builtin
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let cache_key = format!(
+            "{}::{:?}::deep={}::{}::{}::{}",
+            req.query.trim().to_ascii_lowercase(),
+            req.category,
+            req.deep,
+            enabled_fp,
+            torznab.len(),
+            yamls.len()
+        );
+
+        let sort_by = req.sort_by.as_deref().unwrap_or("relevance");
+        let min_seeders = req.min_seeders.unwrap_or(0);
+
+        if let Some((ts, cached_resp)) = self.search_cache.read().get(&cache_key).cloned() {
+            if ts.elapsed() < Duration::from_secs(60) {
+                let mut resp = cached_resp;
+                resp.cached = true;
+                resp.items = deduplicate_and_rank_results(resp.items, sort_by, min_seeders);
+                return Ok(resp);
+            }
+        }
+
+        // Query un-filtered by min_seeders so the 60s cache serves instant filter adjustments
+        let mut raw_req = req.clone();
+        raw_req.min_seeders = Some(0);
+        let mut fresh =
+            search_all_sources(&builtin, &torznab, &yamls, &raw_req, bound, proxy).await;
+
+        if !fresh.items.is_empty() {
+            let mut cache = self.search_cache.write();
+            if cache.len() >= 32 {
+                cache.clear();
+            }
+            cache.insert(cache_key, (Instant::now(), fresh.clone()));
+        }
+
+        if min_seeders > 0 || sort_by != "relevance" {
+            fresh.items = deduplicate_and_rank_results(fresh.items, sort_by, min_seeders);
+        }
+        Ok(fresh)
+    }
+
+    pub async fn search(&self, query: &str) -> Vec<SearchResultItem> {
+        self.search_structured(SearchQueryRequest {
+            query: query.to_string(),
+            ..Default::default()
+        })
+        .await
+        .map(|r| r.items)
+        .unwrap_or_default()
+    }
+
+    /// Reconciles active kernel network interfaces against `VpnMode`:
+    /// - Immediately halts active peer sockets on VPN drop (<500ms zero-leak guarantee).
+    /// - Hot-rebinds `IP_BOUND_IF` / `IPV6_BOUND_IF` when WireGuard/ProtonVPN shifts `utun` index.
+    pub async fn reconcile_vpn_and_session(&self, force_rebind: bool) {
+        let settings = self.settings();
+        match resolve_active_vpn_interface(&settings.vpn_mode).await {
+            Ok(Some(iface)) => {
+                let prev_if = self.bound_interface.read().clone();
+                let dns = inspect_macos_dns(Some(&iface.name)).await;
+                *self.dns_warning.write() = dns.warning.clone();
+
+                if force_rebind || prev_if.as_deref() != Some(iface.name.as_str()) {
+                    info!(
+                        old = ?prev_if,
+                        new = %iface.name,
+                        index = iface.index,
+                        "VPN Sentinel binding session to tunnel interface"
+                    );
+                    *self.shield_status.write() = ShieldStatus::RebindingOrWarning;
+                    let cfg = Self::make_engine_config(
+                        &settings,
+                        &self.app_data_dir,
+                        Some(iface.name.clone()),
+                    );
+                    match self.engine.rebind_session(cfg).await {
+                        Ok(()) => {
+                            *self.bound_interface.write() = Some(iface.name);
+                            *self.shield_status.write() = if dns.tahoe_ranking_leak_detected {
+                                ShieldStatus::RebindingOrWarning
+                            } else {
+                                ShieldStatus::LockedVerified
+                            };
+                        }
+                        Err(e) => {
+                            warn!("Failed to rebind session onto VPN tunnel: {e:#}");
+                            self.engine.halt_network_immediately().await;
+                            *self.bound_interface.write() = None;
+                            *self.shield_status.write() = ShieldStatus::HaltedBlocked;
+                        }
+                    }
+                } else {
+                    *self.shield_status.write() = if dns.tahoe_ranking_leak_detected {
+                        ShieldStatus::RebindingOrWarning
+                    } else {
+                        ShieldStatus::LockedVerified
+                    };
+                }
+            }
+            Ok(None) => {
+                // VpnMode::Off
+                let prev_if = self.bound_interface.read().clone();
+                *self.dns_warning.write() = None;
+                *self.shield_status.write() = ShieldStatus::Unlocked;
+                if force_rebind || prev_if.is_some() {
+                    let cfg = Self::make_engine_config(&settings, &self.app_data_dir, None);
+                    if let Err(e) = self.engine.rebind_session(cfg).await {
+                        warn!("Session rebind (unlocked) failed: {e:#}");
+                    }
+                    *self.bound_interface.write() = None;
+                }
+            }
+            Err(e) => {
+                // Fail-Closed Kill Switch!
+                if *self.shield_status.read() != ShieldStatus::HaltedBlocked {
+                    warn!("VPN Sentinel Fail-Closed triggered: {e}");
+                }
+                self.engine.halt_network_immediately().await;
+                *self.bound_interface.write() = None;
+                *self.shield_status.write() = ShieldStatus::HaltedBlocked;
+            }
+        }
+    }
+
+    fn spawn_vpn_sentinel_loop(daemon: Arc<Self>) {
+        let mut rx = spawn_network_and_wake_monitors();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    SentinelEvent::NetworkChanged => {
+                        daemon.reconcile_vpn_and_session(false).await;
+                    }
+                    SentinelEvent::SystemDidWake { retry_delay_secs } => {
+                        info!(
+                            retry_delay_secs,
+                            "Running post-wake VPN tunnel & Tahoe DNS verification"
+                        );
+                        daemon.reconcile_vpn_and_session(false).await;
+                    }
+                }
+            }
+        });
+    }
+
+    fn spawn_housekeeping_loop(daemon: Arc<Self>) {
+        tokio::spawn(async move {
+            let mut tick_count: u64 = 0;
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                interval.tick().await;
+                tick_count += 1;
+
+                // 1. Update 1 Hz speed sparklines (60-second rolling window)
+                let torrents = daemon.engine.list_torrents().await;
+                let down_sum: u64 = torrents.iter().map(|t| t.download_speed_bps).sum();
+                let up_sum: u64 = torrents.iter().map(|t| t.upload_speed_bps).sum();
+                let has_active_dl = torrents
+                    .iter()
+                    .any(|t| t.state == "downloading" || t.state == "checking");
+
+                {
+                    let mut ds = daemon.down_sparkline.write();
+                    if ds.len() >= 60 {
+                        ds.pop_front();
+                    }
+                    ds.push_back(down_sum);
+
+                    let mut us = daemon.up_sparkline.write();
+                    if us.len() >= 60 {
+                        us.pop_front();
+                    }
+                    us.push_back(up_sum);
+                }
+
+                // 2. Stamp com.apple.quarantine on newly completed torrents + fire post-download hook
+                let newly_finished = daemon.engine.drain_newly_finished_for_quarantine();
+                if !newly_finished.is_empty() {
+                    let hook = daemon.settings.read().post_download_hook.clone();
+                    for (name, hash, folder) in newly_finished {
+                        let folder_cl = folder.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _ = stamp_quarantine_tree(&folder_cl);
+                        });
+                        if let Some(ref script) = hook {
+                            let sc = script.clone();
+                            tokio::spawn(async move {
+                                run_post_download_hook(&sc, &name, &hash, &folder).await;
+                            });
+                        }
+                    }
+                }
+
+                // 3. Every 15 seconds: Power/Thermal/Disk Guard + Alt-Speed Schedule + Watch Folder
+                if tick_count % 15 == 1 {
+                    let settings = daemon.settings();
+                    let pd = evaluate_guards(
+                        &daemon.power_mgr,
+                        &settings.power_disk,
+                        &PathBuf::from(&settings.download_dir),
+                        has_active_dl,
+                    )
+                    .await;
+
+                    if pd.low_disk_paused && !daemon.low_disk_auto_paused.swap(true, Ordering::Relaxed) {
+                        let _ = daemon.engine.pause_all().await;
+                    } else if !pd.low_disk_paused {
+                        daemon.low_disk_auto_paused.store(false, Ordering::Relaxed);
+                    }
+                    *daemon.last_power_disk.write() = pd;
+
+                    daemon.apply_effective_rate_limits().await;
+
+                    if let Some(ref wf) = settings.watch_folder {
+                        let wf_path = PathBuf::from(wf);
+                        for (_path, bytes) in scan_watch_folder(&wf_path) {
+                            let req = if bytes.starts_with(b"magnet:") {
+                                AddRequest {
+                                    source_url_or_magnet: Some(
+                                        String::from_utf8_lossy(&bytes).trim().to_string(),
+                                    ),
+                                    ..Default::default()
+                                }
+                            } else {
+                                AddRequest {
+                                    torrent_bytes_b64: Some(
+                                        base64::engine::general_purpose::STANDARD.encode(bytes),
+                                    ),
+                                    ..Default::default()
+                                }
+                            };
+                            let _ = daemon.engine.add_torrent(req).await;
+                        }
+                    }
+                }
+
+                // 4. Every 120 seconds: RSS Auto-Downloader Regex Rules
+                if tick_count % 120 == 5 {
+                    let rules = daemon.settings.read().rss_rules.clone();
+                    let bound = daemon.bound_interface.read().clone();
+                    for rule in rules.into_iter().filter(|r| r.enabled) {
+                        let mut seen = daemon.rss_seen.read().clone();
+                        if let Ok(grabs) = evaluate_rss_rule(&rule, &mut seen, bound.as_deref()).await {
+                            *daemon.rss_seen.write() = seen;
+                            for g in grabs {
+                                info!(rule = %g.rule_name, title = %g.title, "RSS Auto-Downloader matched torrent");
+                                let _ = daemon
+                                    .engine
+                                    .add_torrent(AddRequest {
+                                        source_url_or_magnet: Some(g.download_url),
+                                        save_path: g.save_path,
+                                        category: g.category,
+                                        ..Default::default()
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Builds a compact viewport-scoped telemetry snapshot for the 4 Hz `tauri::ipc::Channel`.
+    pub async fn build_telemetry_snapshot(
+        &self,
+        viewport_range: Option<(usize, usize)>,
+    ) -> TelemetrySnapshot {
+        let all = self.engine.list_torrents().await;
+        let total_torrents = all.len();
+        let mut active_downloads = 0usize;
+        let mut seeding_count = 0usize;
+        let mut paused_count = 0usize;
+        let mut global_download_bps = 0u64;
+        let mut global_upload_bps = 0u64;
+
+        for t in &all {
+            global_download_bps += t.download_speed_bps;
+            global_upload_bps += t.upload_speed_bps;
+            match t.state.as_str() {
+                "downloading" | "checking" => active_downloads += 1,
+                "seeding" => seeding_count += 1,
+                "paused" => paused_count += 1,
+                _ => {}
+            }
+        }
+
+        let sliced = if let Some((start, end)) = viewport_range {
+            let s = start.min(all.len());
+            let e = end.min(all.len()).max(s);
+            all[s..e].to_vec()
+        } else {
+            all
+        };
+
+        let alt_speed_engaged = {
+            let s = self.settings.read();
+            s.alt_speed_manual_active || s.alt_speed_schedule.should_engage_now()
+        };
+
+        TelemetrySnapshot {
+            total_torrents,
+            active_downloads,
+            seeding_count,
+            paused_count,
+            global_download_bps,
+            global_upload_bps,
+            down_sparkline: self.down_sparkline.read().iter().copied().collect(),
+            up_sparkline: self.up_sparkline.read().iter().copied().collect(),
+            alt_speed_engaged,
+            shield_status: *self.shield_status.read(),
+            bound_vpn_interface: self.bound_interface.read().clone(),
+            dns_warning: self.dns_warning.read().clone(),
+            power_disk: self.last_power_disk.read().clone(),
+            localhost_http_port: self.http_port(),
+            torrents: sliced,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::{SearchCategory, SearchQueryRequest};
+
+    #[test]
+    fn test_legacy_settings_json_upgrades_with_all_twelve_builtin_providers() {
+        let mut val = serde_json::to_value(AppSettings::default_for_home()).unwrap();
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("builtin_providers");
+        }
+        let legacy_json = serde_json::to_string(&val).unwrap();
+        let upgraded: AppSettings = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(upgraded.builtin_providers.len(), 12);
+        assert!(upgraded.builtin_providers.iter().all(|p| p.enabled));
+    }
+
+    #[tokio::test]
+    async fn test_daemon_search_structured_fails_closed_when_vpn_killswitch_halted() {
+        let tmp_dir = std::env::temp_dir().join(format!("slp-search-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let daemon = SlipstreamDaemon::boot(Some(tmp_dir.clone())).await.unwrap();
+        let mut cfg = daemon.settings();
+        cfg.vpn_mode = VpnMode::Manual {
+            interface: "utun99".to_string(),
+        };
+        daemon.update_settings(cfg).await.unwrap();
+        assert_eq!(daemon.shield_status(), ShieldStatus::HaltedBlocked);
+
+        let err = daemon
+            .search_structured(SearchQueryRequest {
+                query: "ubuntu".to_string(),
+                category: SearchCategory::Software,
+                ..Default::default()
+            })
+            .await
+            .expect_err("search_structured must fail closed when VPN Sentinel is HaltedBlocked");
+        assert!(err.to_string().contains("Kill-Switch"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}

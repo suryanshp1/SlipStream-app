@@ -1,0 +1,19 @@
+[package]
+name = "slipstream-mse"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+num-bigint = "0.4"
+num-traits = "0.2"
+pin-project-lite = "0.2"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+sha1_smol = "1.0"
+tokio = { version = "1", features = ["io-util", "net", "time", "macros"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }

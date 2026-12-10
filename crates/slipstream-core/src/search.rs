@@ -1,0 +1,3797 @@
+//! Zero-Python Native Meta-Search Engine (TorrDroid-style Built-In Public Providers + Torznab + Cardigann YAML).
+//!
+//! - 12 free, keyless public providers enabled out-of-the-box: general (`knaben` — itself a
+//!   meta-index over 1337x/TPB/TorrentGalaxy/RuTracker/etc. — `bitsearch`, `torrents_csv`, `apibay`,
+//!   `archive_org`), anime / East-Asian (`nyaa`, `subsplease`, `tokyotosho`, `dmhy`, `acg_rip`,
+//!   `mikan`) and games (`fitgirl`). Category-aware routing skips providers that cannot match.
+//! - Recall maximizers: multi-page **Deep Search**, punctuation-folded query variants with adaptive
+//!   zero-hit fallback, BEP-9 base32 BTIH decoding (32-char hashes are no longer dropped),
+//!   direct magnet / info-hash lookups, and one transient-failure retry per request.
+//! - Precision: token/phrase relevance scoring (`relevance` 0..=100) feeding the default
+//!   `relevance` (Best Match) ranking, so wider nets do not bury the right swarm.
+//! - Native Rust Torznab XML/JSON client compatible with user-hosted Prowlarr and Jackett endpoints.
+//! - Sandboxed BYO Cardigann v11/v12 YAML indexer interpreter.
+//! - BTIH 40-char info-hash normalizer, cross-engine deduplicator, open UDP/HTTP tracker booster,
+//!   quality badge extractor (`4K`, `1080p`, `HDR`, `x265`, etc.), malware spoof detector, and
+//!   composite swarm health scorer (`0..=100`).
+//! - Routes all outbound HTTP requests strictly over the bound VPN interface (`IP_BOUND_IF`) when
+//!   active or a per-indexer / global SOCKS5/HTTP proxy.
+
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
+
+use anyhow::{anyhow, bail, Context, Result};
+use chrono::{DateTime, NaiveDateTime};
+use quick_xml::{events::Event, Reader};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+const PUBLIC_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.openbittorrent.com:6969/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://tracker.cyberia.is:6969/announce",
+    "udp://opentracker.io:6969/announce",
+    "http://tracker.opentrackr.org:1337/announce",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchCategory {
+    #[default]
+    All,
+    Video,
+    Audio,
+    Software,
+    Games,
+    Anime,
+    Books,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltinProviderConfig {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+}
+
+/// `(id, display name)` of every built-in provider, in radar display order.
+const BUILTIN_PROVIDER_CATALOG: &[(&str, &str)] = &[
+    ("knaben", "Knaben Meta-Index"),
+    ("bitsearch", "Bitsearch"),
+    ("torrents_csv", "Torrents-CSV"),
+    ("apibay", "ApiBay"),
+    ("nyaa", "Nyaa"),
+    ("archive_org", "Internet Archive"),
+    ("subsplease", "SubsPlease"),
+    ("tokyotosho", "Tokyo Toshokan"),
+    ("dmhy", "DMHY"),
+    ("acg_rip", "ACG.RIP"),
+    ("mikan", "Mikan"),
+    ("fitgirl", "FitGirl Repacks"),
+];
+
+pub fn default_builtin_providers() -> Vec<BuiltinProviderConfig> {
+    BUILTIN_PROVIDER_CATALOG
+        .iter()
+        .map(|(id, name)| BuiltinProviderConfig {
+            id: (*id).to_string(),
+            name: (*name).to_string(),
+            enabled: true,
+        })
+        .collect()
+}
+
+/// Upgrades a persisted provider list: keeps the user's enable/disable choices for known engines,
+/// drops engines that no longer exist, refreshes display names, and appends newly shipped engines
+/// (enabled) so existing installs pick up new providers without resetting their settings.
+pub fn reconcile_builtin_providers(saved: &[BuiltinProviderConfig]) -> Vec<BuiltinProviderConfig> {
+    let saved_enabled: HashMap<&str, bool> =
+        saved.iter().map(|p| (p.id.as_str(), p.enabled)).collect();
+    BUILTIN_PROVIDER_CATALOG
+        .iter()
+        .map(|(id, name)| BuiltinProviderConfig {
+            id: (*id).to_string(),
+            name: (*name).to_string(),
+            enabled: saved_enabled.get(id).copied().unwrap_or(true),
+        })
+        .collect()
+}
+
+/// Category-aware routing: skips niche providers that structurally cannot match the category
+/// (e.g. anime trackers for `Software`), saving requests and latency without losing recall.
+pub fn provider_supports_category(provider_id: &str, category: SearchCategory) -> bool {
+    use SearchCategory::*;
+    match provider_id {
+        "subsplease" | "dmhy" | "acg_rip" | "mikan" => matches!(category, All | Anime | Video),
+        "tokyotosho" => matches!(category, All | Anime | Video | Audio | Books),
+        "fitgirl" => matches!(category, All | Games | Software),
+        _ => true,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SearchQueryRequest {
+    pub query: String,
+    #[serde(default)]
+    pub category: SearchCategory,
+    #[serde(default)]
+    pub sort_by: Option<String>,
+    #[serde(default)]
+    pub min_seeders: Option<u32>,
+    #[serde(default)]
+    pub limit_per_provider: Option<usize>,
+    /// Deep Search: multi-page fetches, longer timeouts and parallel query variants.
+    #[serde(default)]
+    pub deep: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderSearchStat {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub ok: bool,
+    pub result_count: usize,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchResponse {
+    pub query: String,
+    pub category: SearchCategory,
+    pub total_raw_hits: usize,
+    pub elapsed_ms: u64,
+    pub cached: bool,
+    pub items: Vec<SearchResultItem>,
+    pub provider_stats: Vec<ProviderSearchStat>,
+    #[serde(default)]
+    pub deep: bool,
+    /// Query strings actually sent upstream (original + folded variants).
+    #[serde(default)]
+    pub query_variants: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TorznabIndexerConfig {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub enabled: bool,
+    pub proxy_url: Option<String>,
+    pub categories: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CardigannYamlDefinition {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub links: Vec<String>,
+    pub search: CardigannSearchBlock,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CardigannSearchBlock {
+    #[serde(default)]
+    pub paths: Vec<CardigannPath>,
+    #[serde(default)]
+    pub inputs: HashMap<String, String>,
+    pub rows: CardigannRowSelector,
+    pub fields: HashMap<String, CardigannFieldSelector>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CardigannPath {
+    pub path: String,
+    #[serde(default)]
+    pub response: Option<CardigannResponseType>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CardigannResponseType {
+    #[serde(rename = "type")]
+    pub kind: String, // "json" | "xml" | "html"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CardigannRowSelector {
+    pub selector: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CardigannFieldSelector {
+    #[serde(default)]
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub attribute: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SearchResultItem {
+    pub indexer_id: String,
+    pub indexer_name: String,
+    pub title: String,
+    pub download_url: String,
+    pub magnet_url: Option<String>,
+    pub info_hash: Option<String>,
+    pub size_bytes: u64,
+    pub seeders: u32,
+    pub leechers: u32,
+    pub publish_date: Option<String>,
+    pub category: Option<String>,
+    pub details_url: Option<String>,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default)]
+    pub suspicious: bool,
+    #[serde(default)]
+    pub health_score: u8,
+    #[serde(default)]
+    pub quality_tags: Vec<String>,
+    #[serde(default)]
+    pub created_unix: Option<i64>,
+    /// 0..=100 title-vs-query relevance (token coverage + phrase bonus).
+    #[serde(default)]
+    pub relevance: u8,
+}
+
+fn build_bound_http_client(
+    bound_interface: Option<&str>,
+    proxy_url: Option<&str>,
+    timeout_secs: u64,
+) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(timeout_secs.clamp(3, 6)))
+        .pool_max_idle_per_host(8)
+        .user_agent("Slipstream/1.0.0");
+
+    if let Some(p) = proxy_url.filter(|s| !s.trim().is_empty()) {
+        builder = builder.proxy(reqwest::Proxy::all(p).context("invalid search proxy URL")?);
+    } else {
+        #[cfg(not(windows))]
+        if let Some(iface) = bound_interface {
+            builder = builder.interface(iface);
+        }
+    }
+
+    Ok(builder.build()?)
+}
+
+/// Decodes an RFC 4648 base32 BTIH (32 chars, used by many anime trackers) into 40-char hex.
+fn base32_btih_to_hex(token: &str) -> Option<String> {
+    if token.len() != 32 {
+        return None;
+    }
+    let mut bits: u64 = 0;
+    let mut nbits = 0u32;
+    let mut out = Vec::with_capacity(20);
+    for c in token.bytes() {
+        let v = match c.to_ascii_uppercase() {
+            b @ b'A'..=b'Z' => b - b'A',
+            b @ b'2'..=b'7' => b - b'2' + 26,
+            _ => return None,
+        } as u64;
+        bits = (bits << 5) | v;
+        nbits += 5;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push(((bits >> nbits) & 0xff) as u8);
+        }
+    }
+    (out.len() == 20).then(|| hex::encode(out))
+}
+
+/// Accepts a 40-char hex or 32-char base32 BTIH and returns lowercase hex (rejecting all-zero).
+fn normalize_btih_token(token: &str) -> Option<String> {
+    let t = token.trim();
+    let hex = if t.len() == 40 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+        t.to_ascii_lowercase()
+    } else {
+        base32_btih_to_hex(t)?
+    };
+    (!hex.chars().all(|c| c == '0')).then_some(hex)
+}
+
+/// Returns the raw `xt=urn:btih:<token>` token of a magnet URI (hex or base32, original case).
+fn magnet_btih_token(magnet: &str) -> Option<&str> {
+    let idx = magnet.to_ascii_lowercase().find("urn:btih:")?;
+    let after = &magnet[idx + 9..];
+    let end = after
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(after.len());
+    Some(&after[..end])
+}
+
+/// Normalizes a hex/base32 BTIH or extracts it from a `magnet:?xt=urn:btih:...` URI.
+pub fn normalize_btih(raw_hash: Option<&str>, magnet_or_dl: Option<&str>) -> Option<String> {
+    if let Some(ih) = raw_hash.and_then(normalize_btih_token) {
+        return Some(ih);
+    }
+    magnet_or_dl
+        .and_then(magnet_btih_token)
+        .and_then(normalize_btih_token)
+}
+
+/// If the user pasted a magnet URI or a bare 40-hex / 32-base32 info-hash, returns the hex BTIH.
+pub fn detect_direct_btih(query: &str) -> Option<String> {
+    let q = query.trim();
+    if q.to_ascii_lowercase().starts_with("magnet:") {
+        return normalize_btih(None, Some(q));
+    }
+    if q.contains(char::is_whitespace) {
+        return None;
+    }
+    normalize_btih_token(q)
+}
+
+/// Builds a tracker-boosted magnet link for rapid DHT + UDP tracker metadata resolution.
+/// Base32 `xt` tokens in an existing magnet are rewritten to canonical hex.
+pub fn build_boosted_magnet(info_hash: &str, title: &str, existing_magnet: Option<&str>) -> String {
+    let mut base = if let Some(m) = existing_magnet.filter(|s| s.starts_with("magnet:")) {
+        match magnet_btih_token(m) {
+            Some(tok) if tok.len() != 40 => m.replacen(tok, info_hash, 1),
+            _ => m.to_string(),
+        }
+    } else {
+        format!(
+            "magnet:?xt=urn:btih:{}&dn={}",
+            info_hash,
+            urlencoding::encode(title)
+        )
+    };
+
+    for tr in PUBLIC_TRACKERS {
+        let encoded_tr = urlencoding::encode(tr);
+        if !base.contains(tr) && !base.contains(encoded_tr.as_ref()) {
+            base.push_str("&tr=");
+            base.push_str(&encoded_tr);
+        }
+    }
+    base
+}
+
+/// Extracts standardized quality, codec, and architecture tags from a release title.
+pub fn extract_quality_tags(title: &str) -> Vec<String> {
+    let lower = title.to_ascii_lowercase();
+    let mut tags = Vec::new();
+
+    if lower.contains("2160p") || lower.contains("4k") || lower.contains("uhd") {
+        tags.push("4K".to_string());
+    } else if lower.contains("1080p") {
+        tags.push("1080p".to_string());
+    } else if lower.contains("720p") {
+        tags.push("720p".to_string());
+    }
+
+    if lower.contains("hdr") {
+        tags.push("HDR".to_string());
+    }
+    if lower.contains("dovi") || lower.contains("dolby vision") || lower.contains(".dv.") {
+        tags.push("DV".to_string());
+    }
+    if lower.contains("x265") || lower.contains("h265") || lower.contains("h.265") || lower.contains("hevc") {
+        tags.push("x265".to_string());
+    }
+    if lower.contains("remux") {
+        tags.push("REMUX".to_string());
+    }
+    if lower.contains("flac") || lower.contains("lossless") {
+        tags.push("FLAC".to_string());
+    }
+    if lower.contains("arm64") || lower.contains("aarch64") || lower.contains("apple silicon") {
+        tags.push("ARM64".to_string());
+    }
+
+    tags
+}
+
+/// Detects double-extension media/document malware spoofing (e.g. `Movie.2026.1080p.mkv.exe`).
+pub fn is_title_suspicious_spoof(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    let spoof_suffixes = [
+        ".mkv.exe", ".mp4.exe", ".avi.exe", ".mov.exe", ".mp3.exe", ".pdf.exe",
+        ".mkv.scr", ".mp4.scr", ".mkv.msi", ".mp4.msi", ".mp4.bat", ".mkv.cmd",
+        ".mkv.lnk", ".mp4.lnk", ".mp4.iso", ".mkv.dmg", ".mp4.pkg",
+    ];
+    spoof_suffixes.iter().any(|s| lower.ends_with(s))
+}
+
+/// Computes a 0..=100 composite swarm health score (`0` if flagged suspicious).
+pub fn compute_health_score(
+    seeders: u32,
+    leechers: u32,
+    source_count: usize,
+    verified: bool,
+    suspicious: bool,
+) -> u8 {
+    if suspicious {
+        return 0;
+    }
+    if seeders == 0 {
+        return if leechers > 0 { 8 } else { 2 };
+    }
+    // Log-scaled base score from seeders: 1 -> ~14, 10 -> ~42, 50 -> ~64, 200 -> ~80, 1000+ -> 86
+    let seed_score = ((seeders as f64 + 1.0).ln() * 13.5).min(82.0);
+    let ratio_bonus = if seeders >= leechers.saturating_mul(2) {
+        6.0
+    } else if seeders >= leechers {
+        3.0
+    } else {
+        0.0
+    };
+    let corroboration_bonus = ((source_count.saturating_sub(1)) as f64 * 4.0).min(8.0);
+    let verified_bonus = if verified { 6.0 } else { 0.0 };
+
+    (seed_score + ratio_bonus + corroboration_bonus + verified_bonus)
+        .round()
+        .clamp(1.0, 100.0) as u8
+}
+
+static SIZE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(\d[\d,]*(?:\.\d+)?)\s*([kmgt]i?b|bytes?|b)?\b").unwrap()
+});
+
+/// Parses human-readable byte sizes (e.g. `"1.5 GiB"`, `"624.0 MiB"`, `"45.04MB"`, `"840 KB"`).
+pub fn parse_human_size_bytes(s: &str) -> u64 {
+    let Some(cap) = SIZE_RE.captures(s.trim()) else {
+        return 0;
+    };
+    let Ok(val) = cap[1].replace(',', "").parse::<f64>() else {
+        return 0;
+    };
+    let unit = cap
+        .get(2)
+        .map(|u| u.as_str().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mult: f64 = match unit.as_str() {
+        "tib" | "tb" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        "gib" | "gb" => 1024.0 * 1024.0 * 1024.0,
+        "mib" | "mb" => 1024.0 * 1024.0,
+        "kib" | "kb" => 1024.0,
+        _ => 1.0,
+    };
+    (val * mult) as u64
+}
+
+fn parse_iso_or_rfc2822_unix(s: &str) -> Option<i64> {
+    let s = s.trim();
+    DateTime::parse_from_rfc3339(s)
+        .or_else(|_| DateTime::parse_from_rfc2822(s))
+        .map(|dt| dt.timestamp())
+        .ok()
+        .or_else(|| {
+            // Zone-less ISO timestamps (e.g. Mikan `2026-10-17T23:42:00`) are treated as UTC.
+            NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+                .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S"))
+                .ok()
+                .map(|n| n.and_utc().timestamp())
+        })
+}
+
+// ============================================================================
+// Recall & Precision Primitives: query variants, relevance, retrying fetch, pagination
+// ============================================================================
+
+/// Lowercases and folds punctuation to spaces (apostrophes are dropped: `Ocean's` -> `oceans`),
+/// so `Spider-Man: No Way Home` and `Spider.Man.No.Way.Home` normalize identically.
+pub fn fold_search_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c == '\'' || c == '\u{2019}' || c == '`' {
+            continue;
+        }
+        if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+        } else {
+            out.push(' ');
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Upstream query variants: the user's query as typed, plus a punctuation-folded form when it
+/// differs (many indexes tokenize `Spider-Man` and `Spider Man` differently).
+pub fn build_query_variants(query: &str) -> Vec<String> {
+    let original = query.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut variants = vec![original.clone()];
+    let folded = fold_search_text(&original);
+    if !folded.is_empty() && folded != original.to_lowercase() {
+        variants.push(folded);
+    }
+    variants
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF)
+}
+
+/// 0..=100 relevance of a release title against the query: whole-token coverage (partial credit
+/// for substring hits, which also covers CJK titles without word boundaries) plus a phrase bonus.
+pub fn compute_relevance(query: &str, title: &str) -> u8 {
+    let q = fold_search_text(query);
+    let t = fold_search_text(title);
+    let q_tokens: Vec<&str> = {
+        let mut seen = HashSet::new();
+        q.split(' ').filter(|w| !w.is_empty() && seen.insert(*w)).collect()
+    };
+    if q_tokens.is_empty() {
+        return 50;
+    }
+    if t.is_empty() {
+        return 0;
+    }
+    let t_tokens: HashSet<&str> = t.split(' ').collect();
+    let t_compact: String = t.chars().filter(|c| *c != ' ').collect();
+    let mut credit = 0.0f64;
+    for tok in &q_tokens {
+        if t_tokens.contains(tok) {
+            credit += 1.0;
+        } else if (tok.chars().count() >= 3 || tok.chars().any(is_cjk)) && t_compact.contains(tok) {
+            credit += 0.6;
+        }
+    }
+    let coverage = credit / q_tokens.len() as f64;
+    let phrase_bonus = if q_tokens.len() > 1 && format!(" {t} ").contains(&format!(" {q} ")) {
+        15.0
+    } else if q_tokens.len() == 1 && coverage >= 1.0 {
+        15.0
+    } else {
+        0.0
+    };
+    (coverage * 85.0 + phrase_bonus).round().clamp(0.0, 100.0) as u8
+}
+
+/// Composite Best-Match score: relevance dominates, swarm health breaks ties.
+pub fn best_match_score(item: &SearchResultItem) -> f64 {
+    item.relevance as f64 * 0.65 + item.health_score as f64 * 0.35
+}
+
+/// Sends a request and returns the body, retrying once (after 400 ms) on connect errors,
+/// HTTP 429 and 5xx. Anti-bot interstitials are reported as explicit, non-retried errors.
+async fn fetch_text(rb: reqwest::RequestBuilder, label: &str) -> Result<String> {
+    let mut attempt = 0u8;
+    loop {
+        let req = rb
+            .try_clone()
+            .ok_or_else(|| anyhow!("{label}: request not cloneable"))?;
+        let retryable = match req.send().await {
+            Ok(resp) => {
+                let st = resp.status();
+                if st.is_success() {
+                    let body = resp.text().await?;
+                    if body.contains("<title>Just a moment...</title>") || body.contains("cf-chl-") {
+                        bail!("{label} is behind an anti-bot challenge (unreachable from this network)");
+                    }
+                    return Ok(body);
+                }
+                if st.as_u16() == 429 || st.is_server_error() {
+                    anyhow!("{label} HTTP {st}")
+                } else {
+                    bail!("{label} HTTP {st}");
+                }
+            }
+            Err(e) if e.is_connect() && !e.is_timeout() => anyhow!("{label}: {e}"),
+            Err(e) if e.is_timeout() => bail!("{label}: request timed out"),
+            Err(e) => bail!("{label}: {e}"),
+        };
+        if attempt >= 1 {
+            return Err(retryable);
+        }
+        attempt += 1;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+}
+
+/// Fetches `pages` pages concurrently. Partial success wins: later-page failures (end of results,
+/// throttling) are ignored as long as at least one page answered.
+async fn fetch_pages<F, Fut>(pages: usize, fetch: F) -> Result<Vec<SearchResultItem>>
+where
+    F: Fn(usize) -> Fut,
+    Fut: Future<Output = Result<Vec<SearchResultItem>>>,
+{
+    let results = futures::future::join_all((0..pages.max(1)).map(&fetch)).await;
+    let mut out = Vec::new();
+    let mut first_err = None;
+    let mut any_ok = false;
+    for r in results {
+        match r {
+            Ok(items) => {
+                any_ok = true;
+                out.extend(items);
+            }
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    match (any_ok, first_err) {
+        (false, Some(e)) => Err(e),
+        _ => Ok(out),
+    }
+}
+
+/// Per-request fetch depth. Normal mode is a single wide page; Deep Search walks extra pages.
+#[derive(Debug, Clone, Copy)]
+pub struct FetchPlan {
+    pub deep: bool,
+    /// Hard cap on results kept per provider per query variant.
+    pub cap: usize,
+}
+
+impl FetchPlan {
+    fn pages(&self, normal: usize, deep: usize) -> usize {
+        if self.deep {
+            deep
+        } else {
+            normal
+        }
+    }
+}
+
+fn finalize_item(mut item: SearchResultItem) -> SearchResultItem {
+    let norm_hash = normalize_btih(
+        item.info_hash.as_deref(),
+        item.magnet_url
+            .as_deref()
+            .or(Some(item.download_url.as_str())),
+    );
+    if let Some(ref ih) = norm_hash {
+        let boosted = build_boosted_magnet(ih, &item.title, item.magnet_url.as_deref());
+        item.magnet_url = Some(boosted.clone());
+        if item.download_url.is_empty() || item.download_url.starts_with("magnet:") {
+            item.download_url = boosted;
+        }
+    }
+    item.info_hash = norm_hash;
+    if item.sources.is_empty() {
+        item.sources.push(item.indexer_name.clone());
+    }
+    if item.quality_tags.is_empty() {
+        item.quality_tags = extract_quality_tags(&item.title);
+    }
+    if is_title_suspicious_spoof(&item.title) {
+        item.suspicious = true;
+    }
+    if item.created_unix.is_none() {
+        if let Some(ref pd) = item.publish_date {
+            item.created_unix = parse_iso_or_rfc2822_unix(pd);
+        }
+    }
+    item.health_score = compute_health_score(
+        item.seeders,
+        item.leechers,
+        item.sources.len(),
+        item.verified,
+        item.suspicious,
+    );
+    item
+}
+
+// ============================================================================
+// Built-In Fast Free Public Providers (Knaben, Bitsearch, Torrents-CSV, ApiBay, Nyaa, Archive.org)
+// ============================================================================
+
+pub fn parse_knaben_json(body: &str) -> Result<Vec<SearchResultItem>> {
+    let root: serde_json::Value = serde_json::from_str(body)?;
+    let Some(hits) = root.get("hits").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(hits.len());
+    for h in hits {
+        let title = h
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let raw_hash = h.get("hash").and_then(|v| v.as_str());
+        let raw_magnet = h.get("magnetUrl").and_then(|v| v.as_str());
+        let raw_link = h
+            .get("link")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.starts_with("http"));
+        let norm_ih = normalize_btih(raw_hash, raw_magnet);
+        if norm_ih.is_none() && raw_link.is_none() {
+            continue;
+        }
+
+        let size_bytes = h.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+        let seeders_db = h.get("seeders").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let seeders_live = h.get("liveSeeders").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let seeders = seeders_db.max(seeders_live);
+
+        let leechers = h
+            .get("livePeers")
+            .and_then(|v| v.as_u64())
+            .or_else(|| h.get("peers").and_then(|v| v.as_u64()))
+            .unwrap_or(0) as u32;
+
+        let tracker = h
+            .get("tracker")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let indexer_name = match tracker {
+            Some(t) => format!("Knaben • {}", t),
+            None => "Knaben".to_string(),
+        };
+        let virus_score = h
+            .get("virusDetection")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let publish_date = h
+            .get("date")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let category = h
+            .get("category")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let details_url = h
+            .get("details")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        // Hash-less hits (private-tracker style) are kept as direct `.torrent` downloads.
+        let boosted = norm_ih
+            .as_ref()
+            .map(|ih| build_boosted_magnet(ih, &title, raw_magnet));
+        let download_url = boosted
+            .clone()
+            .or_else(|| raw_link.map(str::to_string))
+            .unwrap_or_default();
+        out.push(finalize_item(SearchResultItem {
+            indexer_id: "knaben".to_string(),
+            indexer_name,
+            title,
+            download_url,
+            magnet_url: boosted,
+            info_hash: norm_ih,
+            size_bytes,
+            seeders,
+            leechers,
+            publish_date,
+            category,
+            details_url,
+            sources: Vec::new(),
+            verified: false,
+            suspicious: virus_score >= 0.70,
+            health_score: 0,
+            quality_tags: Vec::new(),
+            created_unix: None,
+            relevance: 0,
+        }));
+    }
+    Ok(out)
+}
+
+pub async fn query_knaben(
+    client: &reqwest::Client,
+    query: &str,
+    category: SearchCategory,
+    plan: FetchPlan,
+) -> Result<Vec<SearchResultItem>> {
+    let cats: Option<Vec<u32>> = match category {
+        SearchCategory::All => None,
+        SearchCategory::Video => Some(vec![2_000_000, 3_000_000]),
+        SearchCategory::Audio => Some(vec![1_000_000]),
+        SearchCategory::Software => Some(vec![4_000_000]),
+        SearchCategory::Games => Some(vec![4_001_000, 7_000_000, 8_000_000]),
+        SearchCategory::Anime => Some(vec![6_000_000]),
+        SearchCategory::Books => Some(vec![9_000_000, 9_001_000, 10_000_000]),
+    };
+    // Knaben serves up to 300 hits per request; Deep Search walks `from` offsets.
+    const PAGE: usize = 300;
+    let page_size = plan.cap.min(PAGE);
+    let hash_lookup = detect_direct_btih(query);
+
+    fetch_pages(plan.pages(1, 3), |page| {
+        let mut payload = serde_json::json!({
+            "query": hash_lookup.as_deref().unwrap_or(query),
+            "size": page_size,
+            "from": page * page_size,
+            "order_by": "seeders",
+            "order_direction": "desc",
+            "hide_unsafe": true,
+            "hide_xxx": true,
+        });
+        if hash_lookup.is_some() {
+            payload["search_field"] = serde_json::json!("hash");
+        }
+        if let Some(ref c) = cats {
+            payload["categories"] = serde_json::json!(c);
+        }
+        let rb = client.post("https://api.knaben.org/v1").json(&payload);
+        async move { parse_knaben_json(&fetch_text(rb, "Knaben").await?) }
+    })
+    .await
+}
+
+pub fn parse_bitsearch_json(body: &str) -> Result<Vec<SearchResultItem>> {
+    let root: serde_json::Value = serde_json::from_str(body)?;
+    let Some(results) = root.get("results").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(results.len());
+    for r in results {
+        let cat_id = r.get("category").and_then(|v| v.as_u64()).unwrap_or(0);
+        if cat_id == 10 {
+            continue; // Skip adult category 10
+        }
+        let title = r
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let raw_hash = r.get("infohash").and_then(|v| v.as_str());
+        let Some(ih) = normalize_btih(raw_hash, None) else {
+            continue;
+        };
+        if title.is_empty() {
+            continue;
+        }
+        let size_bytes = r.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let seeders = r.get("seeders").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let leechers = r.get("leechers").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let verified = r.get("verified").and_then(|v| v.as_bool()).unwrap_or(false);
+        let publish_date = r
+            .get("createdAt")
+            .and_then(|v| v.as_str())
+            .or_else(|| r.get("updatedAt").and_then(|v| v.as_str()))
+            .map(|s| s.to_string());
+        let cat_label = match cat_id {
+            2 => Some("Movies".to_string()),
+            3 => Some("TV".to_string()),
+            4 => Some("Anime".to_string()),
+            5 => Some("Software".to_string()),
+            6 => Some("Games".to_string()),
+            7 | 8 => Some("Audio".to_string()),
+            9 => Some("Books".to_string()),
+            _ => r
+                .get("category")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+        };
+
+        let boosted = build_boosted_magnet(&ih, &title, None);
+        out.push(finalize_item(SearchResultItem {
+            indexer_id: "bitsearch".to_string(),
+            indexer_name: "Bitsearch".to_string(),
+            title,
+            download_url: boosted.clone(),
+            magnet_url: Some(boosted),
+            info_hash: Some(ih),
+            size_bytes,
+            seeders,
+            leechers,
+            publish_date,
+            category: cat_label,
+            details_url: None,
+            sources: Vec::new(),
+            verified,
+            suspicious: false,
+            health_score: 0,
+            quality_tags: Vec::new(),
+            created_unix: None,
+            relevance: 0,
+        }));
+    }
+    Ok(out)
+}
+
+pub async fn query_bitsearch(
+    client: &reqwest::Client,
+    query: &str,
+    category: SearchCategory,
+    plan: FetchPlan,
+) -> Result<Vec<SearchResultItem>> {
+    let cat_param = match category {
+        SearchCategory::Anime => Some("4"),
+        SearchCategory::Software => Some("5"),
+        SearchCategory::Games => Some("6"),
+        SearchCategory::Audio => Some("7"),
+        SearchCategory::Books => Some("9"),
+        SearchCategory::All | SearchCategory::Video => None,
+    };
+    let per_page = plan.cap.min(100);
+    let effective_q = detect_direct_btih(query);
+    let q_str = effective_q.as_deref().unwrap_or(query);
+
+    let mut items = fetch_pages(plan.pages(1, 3), |page| {
+        let mut url = url::Url::parse("https://bitsearch.eu/api/v1/search").expect("static url");
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("q", q_str);
+            qp.append_pair("sort", "seeders");
+            qp.append_pair("limit", &per_page.to_string());
+            qp.append_pair("page", &(page + 1).to_string());
+            if let Some(c) = cat_param {
+                qp.append_pair("category", c);
+            }
+        }
+        let rb = client.get(url);
+        async move { parse_bitsearch_json(&fetch_text(rb, "Bitsearch").await?) }
+    })
+    .await?;
+    if category == SearchCategory::Video {
+        items.retain(|i| {
+            matches!(
+                i.category.as_deref(),
+                Some("Movies") | Some("TV") | Some("Anime") | None
+            )
+        });
+    }
+    Ok(items)
+}
+
+pub fn parse_torrents_csv_json(body: &str) -> Result<Vec<SearchResultItem>> {
+    let root: serde_json::Value = serde_json::from_str(body)?;
+    let Some(arr) = root.get("torrents").and_then(|v| v.as_array()) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for r in arr {
+        let title = r
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let raw_hash = r.get("infohash").and_then(|v| v.as_str());
+        let Some(ih) = normalize_btih(raw_hash, None) else {
+            continue;
+        };
+        if title.is_empty() {
+            continue;
+        }
+        let size_bytes = r.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+        let seeders = r.get("seeders").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let leechers = r.get("leechers").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let created_unix = r.get("created_unix").and_then(|v| v.as_i64());
+
+        let boosted = build_boosted_magnet(&ih, &title, None);
+        out.push(finalize_item(SearchResultItem {
+            indexer_id: "torrents_csv".to_string(),
+            indexer_name: "Torrents-CSV".to_string(),
+            title,
+            download_url: boosted.clone(),
+            magnet_url: Some(boosted),
+            info_hash: Some(ih),
+            size_bytes,
+            seeders,
+            leechers,
+            publish_date: None,
+            category: None,
+            details_url: None,
+            sources: Vec::new(),
+            verified: false,
+            suspicious: false,
+            health_score: 0,
+            quality_tags: Vec::new(),
+            created_unix,
+            relevance: 0,
+        }));
+    }
+    Ok(out)
+}
+
+/// Torrents-CSV serves 25 rows per call and paginates with an opaque `next` -> `after` cursor,
+/// so pages are walked sequentially (2 in normal mode, 8 in Deep Search).
+pub async fn query_torrents_csv(
+    client: &reqwest::Client,
+    query: &str,
+    plan: FetchPlan,
+) -> Result<Vec<SearchResultItem>> {
+    let mut out = Vec::new();
+    let mut after: Option<u64> = None;
+    for page in 0..plan.pages(2, 8) {
+        let mut url = url::Url::parse("https://torrents-csv.com/service/search")?;
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("q", query);
+            qp.append_pair("size", "25");
+            if let Some(a) = after {
+                qp.append_pair("after", &a.to_string());
+            }
+        }
+        let body = match fetch_text(client.get(url), "Torrents-CSV").await {
+            Ok(b) => b,
+            Err(e) if page == 0 => return Err(e),
+            Err(_) => break,
+        };
+        let batch = parse_torrents_csv_json(&body)?;
+        let next = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("next").and_then(|n| n.as_u64()));
+        let batch_len = batch.len();
+        out.extend(batch);
+        match next {
+            Some(n) if batch_len >= 25 && out.len() < plan.cap && Some(n) != after => after = Some(n),
+            _ => break,
+        }
+    }
+    Ok(out)
+}
+
+fn json_val_to_u64(v: Option<&serde_json::Value>) -> u64 {
+    match v {
+        Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+pub fn parse_apibay_json(body: &str) -> Result<Vec<SearchResultItem>> {
+    let root: serde_json::Value = serde_json::from_str(body)?;
+    let Some(arr) = root.as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for r in arr {
+        let raw_hash = r.get("info_hash").and_then(|v| v.as_str());
+        let Some(ih) = normalize_btih(raw_hash, None) else {
+            continue; // Automatically rejects 0000000000000000000000000000000000000000 "No results returned"
+        };
+        let title = r
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let cat_num = json_val_to_u64(r.get("category"));
+        if (500..600).contains(&cat_num) {
+            continue; // Skip adult 5xx category
+        }
+        let cat_label = match cat_num / 100 {
+            1 => Some("Audio".to_string()),
+            2 => Some("Video".to_string()),
+            3 => Some("Software".to_string()),
+            4 => Some("Games".to_string()),
+            6 => Some("Books".to_string()),
+            _ => None,
+        };
+
+        let size_bytes = json_val_to_u64(r.get("size"));
+        let seeders = json_val_to_u64(r.get("seeders")) as u32;
+        let leechers = json_val_to_u64(r.get("leechers")) as u32;
+        let added_unix = json_val_to_u64(r.get("added"));
+        let status = r.get("status").and_then(|v| v.as_str()).unwrap_or_default();
+        let verified = matches!(status, "vip" | "trusted");
+
+        let boosted = build_boosted_magnet(&ih, &title, None);
+        out.push(finalize_item(SearchResultItem {
+            indexer_id: "apibay".to_string(),
+            indexer_name: "ApiBay".to_string(),
+            title,
+            download_url: boosted.clone(),
+            magnet_url: Some(boosted),
+            info_hash: Some(ih),
+            size_bytes,
+            seeders,
+            leechers,
+            publish_date: None,
+            category: cat_label,
+            details_url: None,
+            sources: Vec::new(),
+            verified,
+            suspicious: false,
+            health_score: 0,
+            quality_tags: Vec::new(),
+            created_unix: (added_unix > 0).then_some(added_unix as i64),
+            relevance: 0,
+        }));
+    }
+    Ok(out)
+}
+
+pub async fn query_apibay(
+    client: &reqwest::Client,
+    query: &str,
+    category: SearchCategory,
+    plan: FetchPlan,
+) -> Result<Vec<SearchResultItem>> {
+    let mut url = url::Url::parse("https://apibay.org/q.php")?;
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("q", query);
+        let cat = match category {
+            SearchCategory::Audio => "100",
+            SearchCategory::Video => "200",
+            SearchCategory::Software => "300",
+            SearchCategory::Games => "400",
+            SearchCategory::Books => "601",
+            SearchCategory::All | SearchCategory::Anime => "0",
+        };
+        if cat != "0" {
+            qp.append_pair("cat", cat);
+        }
+    }
+
+    let body = fetch_text(client.get(url), "ApiBay").await?;
+    let mut items = parse_apibay_json(&body)?;
+    items.truncate(plan.cap);
+    Ok(items)
+}
+
+pub fn parse_nyaa_rss(xml: &str) -> Result<Vec<SearchResultItem>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut items = Vec::new();
+    let mut in_item = false;
+    let mut current_tag = String::new();
+
+    let mut title = String::new();
+    let mut link = String::new();
+    let mut guid = String::new();
+    let mut pub_date = None;
+    let mut seeders: u32 = 0;
+    let mut leechers: u32 = 0;
+    let mut info_hash: Option<String> = None;
+    let mut category: Option<String> = None;
+    let mut size_bytes: u64 = 0;
+    let mut trusted = false;
+
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if local == "item" {
+                    in_item = true;
+                    title.clear();
+                    link.clear();
+                    guid.clear();
+                    pub_date = None;
+                    seeders = 0;
+                    leechers = 0;
+                    info_hash = None;
+                    category = None;
+                    size_bytes = 0;
+                    trusted = false;
+                } else if in_item {
+                    current_tag = local;
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if in_item {
+                    let raw = String::from_utf8_lossy(&t);
+                    let val = quick_xml::escape::unescape(&raw)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| raw.into_owned());
+                    match current_tag.as_str() {
+                        "title" if title.is_empty() => title = val,
+                        "link" if link.is_empty() => link = val,
+                        "guid" if guid.is_empty() => guid = val,
+                        "pubDate" => pub_date = Some(val),
+                        "seeders" => seeders = val.parse().unwrap_or(0),
+                        "leechers" => leechers = val.parse().unwrap_or(0),
+                        "infoHash" => info_hash = Some(val),
+                        "category" => category = Some(val),
+                        "size" => size_bytes = parse_human_size_bytes(&val),
+                        "trusted" => trusted = val.eq_ignore_ascii_case("yes"),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if local == "item" && in_item {
+                    in_item = false;
+                    let norm_ih = normalize_btih(info_hash.as_deref(), None);
+                    let magnet = norm_ih
+                        .as_ref()
+                        .map(|ih| build_boosted_magnet(ih, &title, None));
+                    let dl = magnet.clone().unwrap_or_else(|| link.clone());
+                    if !title.is_empty() && !dl.is_empty() {
+                        items.push(finalize_item(SearchResultItem {
+                            indexer_id: "nyaa".to_string(),
+                            indexer_name: "Nyaa".to_string(),
+                            title: title.clone(),
+                            download_url: dl,
+                            magnet_url: magnet,
+                            info_hash: norm_ih,
+                            size_bytes,
+                            seeders,
+                            leechers,
+                            publish_date: pub_date.take(),
+                            category: category.take(),
+                            details_url: (!guid.is_empty()).then(|| guid.clone()),
+                            sources: Vec::new(),
+                            verified: trusted,
+                            suspicious: false,
+                            health_score: 0,
+                            quality_tags: Vec::new(),
+                            created_unix: None,
+                            relevance: 0,
+                        }));
+                    }
+                }
+                current_tag.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("Nyaa RSS XML parse error: {}", e),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(items)
+}
+
+pub async fn query_nyaa(
+    client: &reqwest::Client,
+    query: &str,
+    category: SearchCategory,
+    plan: FetchPlan,
+) -> Result<Vec<SearchResultItem>> {
+    let cat = match category {
+        SearchCategory::Anime => "1_0",
+        SearchCategory::Audio => "2_0",
+        SearchCategory::Books => "3_0",
+        SearchCategory::Video => "4_0",
+        SearchCategory::Software | SearchCategory::Games => "6_0",
+        SearchCategory::All => "0_0",
+    };
+    // Nyaa RSS returns 75 rows per page, sorted by seeders when `s=seeders&o=desc`.
+    let mut items = fetch_pages(plan.pages(1, 3), |page| {
+        let mut url = url::Url::parse("https://nyaa.si/").expect("static url");
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("page", "rss");
+            qp.append_pair("q", query);
+            qp.append_pair("s", "seeders");
+            qp.append_pair("o", "desc");
+            if cat != "0_0" {
+                qp.append_pair("c", cat);
+            }
+            if page > 0 {
+                qp.append_pair("p", &(page + 1).to_string());
+            }
+        }
+        let rb = client.get(url);
+        async move { parse_nyaa_rss(&fetch_text(rb, "Nyaa").await?) }
+    })
+    .await?;
+    items.sort_by(|a, b| b.seeders.cmp(&a.seeders));
+    items.truncate(plan.cap);
+    Ok(items)
+}
+
+pub fn parse_archive_org_json(body: &str) -> Result<Vec<SearchResultItem>> {
+    let root: serde_json::Value = serde_json::from_str(body)?;
+    let Some(docs) = root
+        .get("response")
+        .and_then(|r| r.get("docs"))
+        .and_then(|d| d.as_array())
+    else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::with_capacity(docs.len());
+    for d in docs {
+        let title = match d.get("title") {
+            Some(serde_json::Value::String(s)) => s.trim().to_string(),
+            Some(serde_json::Value::Array(a)) => a
+                .first()
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            _ => String::new(),
+        };
+        let btih_raw = match d.get("btih") {
+            Some(serde_json::Value::String(s)) => Some(s.as_str()),
+            Some(serde_json::Value::Array(a)) => a.first().and_then(|v| v.as_str()),
+            _ => None,
+        };
+        let identifier = d
+            .get("identifier")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        let norm_ih = normalize_btih(btih_raw, None);
+        let fallback_torrent = (!identifier.is_empty()).then(|| {
+            format!(
+                "https://archive.org/download/{}/{}_archive.torrent",
+                identifier, identifier
+            )
+        });
+
+        let magnet = norm_ih
+            .as_ref()
+            .map(|ih| build_boosted_magnet(ih, &title, None));
+        let Some(dl) = magnet.clone().or(fallback_torrent) else {
+            continue;
+        };
+
+        let size_bytes = json_val_to_u64(d.get("item_size"));
+        let downloads = json_val_to_u64(d.get("downloads"));
+        // Archive.org HTTP webseeds every BitTorrent item permanently via webseed servers + peers
+        let estimated_seeders = ((downloads / 500).clamp(2, 45) as u32).max(2);
+        let mediatype = d
+            .get("mediatype")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let pub_date = d
+            .get("publicdate")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let details_url =
+            (!identifier.is_empty()).then(|| format!("https://archive.org/details/{}", identifier));
+
+        out.push(finalize_item(SearchResultItem {
+            indexer_id: "archive_org".to_string(),
+            indexer_name: "Internet Archive".to_string(),
+            title,
+            download_url: dl,
+            magnet_url: magnet,
+            info_hash: norm_ih,
+            size_bytes,
+            seeders: estimated_seeders,
+            leechers: 0,
+            publish_date: pub_date,
+            category: mediatype,
+            details_url,
+            sources: Vec::new(),
+            verified: true,
+            suspicious: false,
+            health_score: 0,
+            quality_tags: Vec::new(),
+            created_unix: None,
+            relevance: 0,
+        }));
+    }
+    Ok(out)
+}
+
+pub async fn query_archive_org(
+    client: &reqwest::Client,
+    query: &str,
+    category: SearchCategory,
+    plan: FetchPlan,
+) -> Result<Vec<SearchResultItem>> {
+    let media_clause = match category {
+        SearchCategory::Video | SearchCategory::Anime => " AND mediatype:movies",
+        SearchCategory::Audio => " AND (mediatype:audio OR mediatype:etree)",
+        SearchCategory::Software | SearchCategory::Games => " AND mediatype:software",
+        SearchCategory::Books => " AND mediatype:texts",
+        SearchCategory::All => "",
+    };
+    // Folding strips Lucene metacharacters (`:` `"` `(` `-` ...) that would break the query.
+    let safe_query = fold_search_text(query);
+    if safe_query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let q_expr = format!("({}) AND format:\"Archive BitTorrent\"{}", safe_query, media_clause);
+
+    let mut url = url::Url::parse("https://archive.org/advancedsearch.php")?;
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("q", &q_expr);
+        for field in [
+            "identifier",
+            "title",
+            "btih",
+            "item_size",
+            "mediatype",
+            "publicdate",
+            "downloads",
+        ] {
+            qp.append_pair("fl[]", field);
+        }
+        qp.append_pair("sort[]", "downloads desc");
+        qp.append_pair("rows", &plan.cap.min(if plan.deep { 200 } else { 60 }).to_string());
+        qp.append_pair("output", "json");
+    }
+
+    let body = fetch_text(client.get(url), "Archive.org").await?;
+    parse_archive_org_json(&body)
+}
+
+// ============================================================================
+// Additional Built-In Free Public Providers (SubsPlease, Tokyo Toshokan, DMHY, ACG.RIP, Mikan, FitGirl)
+// ============================================================================
+
+fn extract_magnet_param(magnet: &str, key: &str) -> Option<String> {
+    let parsed = url::Url::parse(magnet).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if k.eq_ignore_ascii_case(key) && !v.is_empty() {
+            return Some(v.into_owned());
+        }
+    }
+    None
+}
+
+fn unescape_xml_entities(s: &str) -> String {
+    quick_xml::escape::unescape(s)
+        .map(|c| c.into_owned())
+        .unwrap_or_else(|_| s.to_string())
+}
+
+static MAGNET_IN_HTML_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)(magnet:\?xt=urn:btih:[^"'<\s]+)"#).unwrap());
+static TT_SIZE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)Size:\s*([^<\r\n]+)").unwrap());
+static TT_AUTH_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)Authorized:\s*([^<\r\n]+)").unwrap());
+static FITGIRL_SIZE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)(?:Repack|Original)\s+Size:\s*(?:<[^>]+>\s*)*([^<\r\n]+)").unwrap()
+});
+static HEX40_STEM_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b([0-9a-f]{40})\b").unwrap());
+
+pub fn parse_subsplease_json(body: &str) -> Result<Vec<SearchResultItem>> {
+    let root: serde_json::Value = serde_json::from_str(body)?;
+    // SubsPlease returns `[]` when there are zero hits and an object keyed by release otherwise.
+    let Some(map) = root.as_object() else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::new();
+    for entry in map.values() {
+        let show = entry
+            .get("show")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim();
+        let episode = entry
+            .get("episode")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim();
+        let release_date = entry
+            .get("release_date")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let Some(downloads) = entry.get("downloads").and_then(|v| v.as_array()) else {
+            continue;
+        };
+
+        for dl_obj in downloads {
+            let Some(raw_magnet) = dl_obj.get("magnet").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(ih) = normalize_btih(None, Some(raw_magnet)) else {
+                continue;
+            };
+            let res = dl_obj
+                .get("res")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim();
+
+            let title = extract_magnet_param(raw_magnet, "dn")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| match (show.is_empty(), episode.is_empty(), res.is_empty()) {
+                    (false, false, false) => format!("[SubsPlease] {show} - {episode} ({res}p)"),
+                    (false, false, true) => format!("[SubsPlease] {show} - {episode}"),
+                    _ => format!("[SubsPlease] {ih}"),
+                });
+            let size_bytes = extract_magnet_param(raw_magnet, "xl")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let boosted = build_boosted_magnet(&ih, &title, Some(raw_magnet));
+
+            out.push(finalize_item(SearchResultItem {
+                indexer_id: "subsplease".to_string(),
+                indexer_name: "SubsPlease".to_string(),
+                title,
+                download_url: boosted.clone(),
+                magnet_url: Some(boosted),
+                info_hash: Some(ih),
+                size_bytes,
+                seeders: 0,
+                leechers: 0,
+                publish_date: release_date.clone(),
+                category: Some("Anime".to_string()),
+                details_url: Some("https://subsplease.org/".to_string()),
+                sources: Vec::new(),
+                verified: true,
+                suspicious: false,
+                health_score: 0,
+                quality_tags: Vec::new(),
+                created_unix: None,
+                relevance: 0,
+            }));
+        }
+    }
+    Ok(out)
+}
+
+pub async fn query_subsplease(
+    client: &reqwest::Client,
+    query: &str,
+    plan: FetchPlan,
+) -> Result<Vec<SearchResultItem>> {
+    let mut url = url::Url::parse("https://subsplease.org/api/")?;
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("f", "search");
+        qp.append_pair("tz", "UTC");
+        qp.append_pair("s", query);
+    }
+    let body = fetch_text(client.get(url), "SubsPlease").await?;
+    let mut items = parse_subsplease_json(&body)?;
+    items.truncate(plan.cap);
+    Ok(items)
+}
+
+pub fn parse_tokyotosho_rss(xml: &str) -> Result<Vec<SearchResultItem>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut items = Vec::new();
+    let mut in_item = false;
+    let mut current_tag = String::new();
+
+    let mut title = String::new();
+    let mut link = String::new();
+    let mut guid = String::new();
+    let mut description = String::new();
+    let mut pub_date: Option<String> = None;
+    let mut category: Option<String> = None;
+
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if local == "item" {
+                    in_item = true;
+                    title.clear();
+                    link.clear();
+                    guid.clear();
+                    description.clear();
+                    pub_date = None;
+                    category = None;
+                } else if in_item {
+                    current_tag = local;
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if in_item {
+                    let raw = String::from_utf8_lossy(&t);
+                    let val = unescape_xml_entities(&raw);
+                    match current_tag.as_str() {
+                        "title" if title.is_empty() => title = val,
+                        "link" if link.is_empty() => link = val,
+                        "guid" if guid.is_empty() => guid = val,
+                        "description" => description.push_str(&val),
+                        "pubDate" if pub_date.is_none() => pub_date = Some(val),
+                        "category" if category.is_none() => category = Some(val),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::CData(c)) => {
+                if in_item {
+                    let val = String::from_utf8_lossy(&c).into_owned();
+                    match current_tag.as_str() {
+                        "title" if title.is_empty() => title = val,
+                        "link" if link.is_empty() => link = val,
+                        "guid" if guid.is_empty() => guid = val,
+                        "description" => description.push_str(&val),
+                        "category" if category.is_none() => category = Some(val),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if local == "item" && in_item {
+                    in_item = false;
+                    let is_adult = category
+                        .as_deref()
+                        .map(|c| c.to_ascii_lowercase().contains("hentai"))
+                        .unwrap_or(false);
+                    if !is_adult {
+                        let raw_magnet = MAGNET_IN_HTML_RE
+                            .captures(&description)
+                            .map(|c| unescape_xml_entities(&c[1]));
+                        let norm_ih = normalize_btih(None, raw_magnet.as_deref());
+                        let boosted_magnet = norm_ih.as_ref().map(|ih| {
+                            build_boosted_magnet(ih, &title, raw_magnet.as_deref())
+                        });
+                        let dl = boosted_magnet
+                            .clone()
+                            .or_else(|| (!link.is_empty()).then(|| link.clone()))
+                            .unwrap_or_default();
+                        let size_bytes = TT_SIZE_RE
+                            .captures(&description)
+                            .map(|c| parse_human_size_bytes(&c[1]))
+                            .unwrap_or(0);
+                        let verified = TT_AUTH_RE
+                            .captures(&description)
+                            .map(|c| {
+                                let v = c[1].trim().to_ascii_lowercase();
+                                v == "yes" || v == "trusted"
+                            })
+                            .unwrap_or(false);
+
+                        if !title.is_empty() && !dl.is_empty() {
+                            items.push(finalize_item(SearchResultItem {
+                                indexer_id: "tokyotosho".to_string(),
+                                indexer_name: "Tokyo Toshokan".to_string(),
+                                title: title.clone(),
+                                download_url: dl,
+                                magnet_url: boosted_magnet,
+                                info_hash: norm_ih,
+                                size_bytes,
+                                seeders: 0,
+                                leechers: 0,
+                                publish_date: pub_date.take(),
+                                category: category.take(),
+                                details_url: (!guid.is_empty()).then(|| guid.clone()),
+                                sources: Vec::new(),
+                                verified,
+                                suspicious: false,
+                                health_score: 0,
+                                quality_tags: Vec::new(),
+                                created_unix: None,
+                                relevance: 0,
+                            }));
+                        }
+                    }
+                }
+                current_tag.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("Tokyo Toshokan RSS parse error: {}", e),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(items)
+}
+
+pub async fn query_tokyotosho(
+    client: &reqwest::Client,
+    query: &str,
+    plan: FetchPlan,
+) -> Result<Vec<SearchResultItem>> {
+    let mut url = url::Url::parse("https://www.tokyotosho.info/rss.php")?;
+    url.query_pairs_mut().append_pair("terms", query);
+    let xml = fetch_text(client.get(url), "Tokyo Toshokan").await?;
+    let mut items = parse_tokyotosho_rss(&xml)?;
+    items.truncate(plan.cap);
+    Ok(items)
+}
+
+pub fn parse_dmhy_rss(xml: &str) -> Result<Vec<SearchResultItem>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut items = Vec::new();
+    let mut in_item = false;
+    let mut current_tag = String::new();
+
+    let mut title = String::new();
+    let mut link = String::new();
+    let mut pub_date: Option<String> = None;
+    let mut category: Option<String> = None;
+    let mut enclosure_url: Option<String> = None;
+    let mut enclosure_len: u64 = 0;
+
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if local == "item" {
+                    in_item = true;
+                    title.clear();
+                    link.clear();
+                    pub_date = None;
+                    category = None;
+                    enclosure_url = None;
+                    enclosure_len = 0;
+                } else if in_item {
+                    if local == "enclosure" {
+                        for attr in e.attributes().flatten() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref());
+                            let v = attr.unescape_value().unwrap_or_default().into_owned();
+                            if k == "url" && !v.is_empty() {
+                                enclosure_url = Some(v);
+                            } else if k == "length" && enclosure_len == 0 {
+                                enclosure_len = v.parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    current_tag = local;
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if in_item {
+                    let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                    if local == "enclosure" {
+                        for attr in e.attributes().flatten() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref());
+                            let v = attr.unescape_value().unwrap_or_default().into_owned();
+                            if k == "url" && !v.is_empty() {
+                                enclosure_url = Some(v);
+                            } else if k == "length" && enclosure_len == 0 {
+                                enclosure_len = v.parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if in_item {
+                    let raw = String::from_utf8_lossy(&t);
+                    let val = unescape_xml_entities(&raw);
+                    match current_tag.as_str() {
+                        "title" if title.is_empty() => title = val,
+                        "link" if link.is_empty() => link = val,
+                        "pubDate" if pub_date.is_none() => pub_date = Some(val),
+                        "category" if category.is_none() => category = Some(val),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::CData(c)) => {
+                if in_item {
+                    let val = String::from_utf8_lossy(&c).into_owned();
+                    match current_tag.as_str() {
+                        "title" if title.is_empty() => title = val,
+                        "category" if category.is_none() => category = Some(val),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if local == "item" && in_item {
+                    in_item = false;
+                    let norm_ih = normalize_btih(None, enclosure_url.as_deref());
+                    let magnet = norm_ih.as_ref().map(|ih| {
+                        build_boosted_magnet(ih, &title, enclosure_url.as_deref())
+                    });
+                    let dl = magnet.clone().or_else(|| enclosure_url.take()).unwrap_or_default();
+                    if !title.is_empty() && !dl.is_empty() {
+                        items.push(finalize_item(SearchResultItem {
+                            indexer_id: "dmhy".to_string(),
+                            indexer_name: "DMHY".to_string(),
+                            title: title.clone(),
+                            download_url: dl,
+                            magnet_url: magnet,
+                            info_hash: norm_ih,
+                            size_bytes: enclosure_len,
+                            seeders: 0,
+                            leechers: 0,
+                            publish_date: pub_date.take(),
+                            category: category.take().or_else(|| Some("Anime".to_string())),
+                            details_url: (!link.is_empty()).then(|| link.clone()),
+                            sources: Vec::new(),
+                            verified: false,
+                            suspicious: false,
+                            health_score: 0,
+                            quality_tags: Vec::new(),
+                            created_unix: None,
+                            relevance: 0,
+                        }));
+                    }
+                }
+                current_tag.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("DMHY RSS parse error: {}", e),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(items)
+}
+
+pub async fn query_dmhy(
+    client: &reqwest::Client,
+    query: &str,
+    plan: FetchPlan,
+) -> Result<Vec<SearchResultItem>> {
+    let mut url = url::Url::parse("https://share.dmhy.org/topics/rss/rss.xml")?;
+    url.query_pairs_mut().append_pair("keyword", query);
+    let xml = fetch_text(client.get(url), "DMHY").await?;
+    let mut items = parse_dmhy_rss(&xml)?;
+    items.truncate(plan.cap);
+    Ok(items)
+}
+
+pub fn parse_acg_rip_rss(xml: &str) -> Result<Vec<SearchResultItem>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut items = Vec::new();
+    let mut in_item = false;
+    let mut current_tag = String::new();
+
+    let mut title = String::new();
+    let mut link = String::new();
+    let mut pub_date: Option<String> = None;
+    let mut enclosure_url: Option<String> = None;
+    let mut size_bytes: u64 = 0;
+
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if local == "item" {
+                    in_item = true;
+                    title.clear();
+                    link.clear();
+                    pub_date = None;
+                    enclosure_url = None;
+                    size_bytes = 0;
+                } else if in_item {
+                    if local == "enclosure" || local == "content" {
+                        for attr in e.attributes().flatten() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref());
+                            let v = attr.unescape_value().unwrap_or_default().into_owned();
+                            if k == "url" && enclosure_url.is_none() && !v.is_empty() {
+                                enclosure_url = Some(v);
+                            } else if (k == "length" || k == "fileSize") && size_bytes == 0 {
+                                size_bytes = v.parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    current_tag = local;
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if in_item {
+                    let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                    if local == "enclosure" || local == "content" {
+                        for attr in e.attributes().flatten() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref());
+                            let v = attr.unescape_value().unwrap_or_default().into_owned();
+                            if k == "url" && enclosure_url.is_none() && !v.is_empty() {
+                                enclosure_url = Some(v);
+                            } else if (k == "length" || k == "fileSize") && size_bytes == 0 {
+                                size_bytes = v.parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if in_item {
+                    let raw = String::from_utf8_lossy(&t);
+                    let val = unescape_xml_entities(&raw);
+                    match current_tag.as_str() {
+                        "title" if title.is_empty() => title = val,
+                        "link" if link.is_empty() => link = val,
+                        "pubDate" if pub_date.is_none() => pub_date = Some(val),
+                        "contentLength" if size_bytes == 0 => {
+                            size_bytes = val.trim().parse().unwrap_or(0);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::CData(c)) => {
+                if in_item && current_tag == "title" && title.is_empty() {
+                    title = String::from_utf8_lossy(&c).into_owned();
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if local == "item" && in_item {
+                    in_item = false;
+                    let dl = enclosure_url.take().unwrap_or_else(|| link.clone());
+                    if !title.is_empty() && !dl.is_empty() {
+                        items.push(finalize_item(SearchResultItem {
+                            indexer_id: "acg_rip".to_string(),
+                            indexer_name: "ACG.RIP".to_string(),
+                            title: title.clone(),
+                            download_url: dl,
+                            magnet_url: None,
+                            info_hash: None,
+                            size_bytes,
+                            seeders: 0,
+                            leechers: 0,
+                            publish_date: pub_date.take(),
+                            category: Some("Anime".to_string()),
+                            details_url: (!link.is_empty()).then(|| link.clone()),
+                            sources: Vec::new(),
+                            verified: false,
+                            suspicious: false,
+                            health_score: 0,
+                            quality_tags: Vec::new(),
+                            created_unix: None,
+                            relevance: 0,
+                        }));
+                    }
+                }
+                current_tag.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("ACG.RIP RSS parse error: {}", e),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(items)
+}
+
+pub async fn query_acg_rip(
+    client: &reqwest::Client,
+    query: &str,
+    plan: FetchPlan,
+) -> Result<Vec<SearchResultItem>> {
+    let mut items = fetch_pages(plan.pages(1, 3), |page| {
+        let mut url = url::Url::parse("https://acg.rip/.xml").expect("static url");
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("term", query);
+            if page > 0 {
+                qp.append_pair("page", &(page + 1).to_string());
+            }
+        }
+        let rb = client.get(url);
+        async move { parse_acg_rip_rss(&fetch_text(rb, "ACG.RIP").await?) }
+    })
+    .await?;
+    items.truncate(plan.cap);
+    Ok(items)
+}
+
+pub fn parse_mikan_rss(xml: &str) -> Result<Vec<SearchResultItem>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut items = Vec::new();
+    let mut in_item = false;
+    let mut current_tag = String::new();
+
+    let mut title = String::new();
+    let mut link = String::new();
+    let mut pub_date: Option<String> = None;
+    let mut enclosure_url: Option<String> = None;
+    let mut size_bytes: u64 = 0;
+
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if local == "item" {
+                    in_item = true;
+                    title.clear();
+                    link.clear();
+                    pub_date = None;
+                    enclosure_url = None;
+                    size_bytes = 0;
+                } else if in_item {
+                    if local == "enclosure" {
+                        for attr in e.attributes().flatten() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref());
+                            let v = attr.unescape_value().unwrap_or_default().into_owned();
+                            if k == "url" && !v.is_empty() {
+                                enclosure_url = Some(v);
+                            } else if k == "length" && size_bytes == 0 {
+                                size_bytes = v.parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    current_tag = local;
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if in_item {
+                    let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                    if local == "enclosure" {
+                        for attr in e.attributes().flatten() {
+                            let k = String::from_utf8_lossy(attr.key.as_ref());
+                            let v = attr.unescape_value().unwrap_or_default().into_owned();
+                            if k == "url" && !v.is_empty() {
+                                enclosure_url = Some(v);
+                            } else if k == "length" && size_bytes == 0 {
+                                size_bytes = v.parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if in_item {
+                    let raw = String::from_utf8_lossy(&t);
+                    let val = unescape_xml_entities(&raw);
+                    match current_tag.as_str() {
+                        "title" if title.is_empty() => title = val,
+                        "link" if link.is_empty() => link = val,
+                        "pubDate" if pub_date.is_none() => pub_date = Some(val),
+                        "contentLength" if size_bytes == 0 => {
+                            size_bytes = val.trim().parse().unwrap_or(0);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::CData(c)) => {
+                if in_item && current_tag == "title" && title.is_empty() {
+                    title = String::from_utf8_lossy(&c).into_owned();
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if local == "item" && in_item {
+                    in_item = false;
+                    let dl = enclosure_url.take().unwrap_or_default();
+                    // Mikan episode URLs & `.torrent` filenames embed the exact 40-char hex BTIH.
+                    let raw_hash = HEX40_STEM_RE
+                        .captures(&dl)
+                        .or_else(|| HEX40_STEM_RE.captures(&link))
+                        .map(|c| c[1].to_string());
+                    let norm_ih = normalize_btih(raw_hash.as_deref(), None);
+                    if !title.is_empty() && (!dl.is_empty() || norm_ih.is_some()) {
+                        items.push(finalize_item(SearchResultItem {
+                            indexer_id: "mikan".to_string(),
+                            indexer_name: "Mikan".to_string(),
+                            title: title.clone(),
+                            download_url: dl,
+                            magnet_url: None,
+                            info_hash: norm_ih,
+                            size_bytes,
+                            seeders: 0,
+                            leechers: 0,
+                            publish_date: pub_date.take(),
+                            category: Some("Anime".to_string()),
+                            details_url: (!link.is_empty()).then(|| link.clone()),
+                            sources: Vec::new(),
+                            verified: false,
+                            suspicious: false,
+                            health_score: 0,
+                            quality_tags: Vec::new(),
+                            created_unix: None,
+                            relevance: 0,
+                        }));
+                    }
+                }
+                current_tag.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("Mikan RSS parse error: {}", e),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(items)
+}
+
+pub async fn query_mikan(
+    client: &reqwest::Client,
+    query: &str,
+    plan: FetchPlan,
+) -> Result<Vec<SearchResultItem>> {
+    let mut url = url::Url::parse("https://mikanani.me/RSS/Search")?;
+    url.query_pairs_mut().append_pair("searchstr", query);
+    let xml = fetch_text(client.get(url), "Mikan").await?;
+    let mut items = parse_mikan_rss(&xml)?;
+    items.truncate(plan.cap);
+    Ok(items)
+}
+
+pub fn parse_fitgirl_rss(xml: &str) -> Result<Vec<SearchResultItem>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut items = Vec::new();
+    let mut in_item = false;
+    let mut current_tag = String::new();
+
+    let mut title = String::new();
+    let mut link = String::new();
+    let mut pub_date: Option<String> = None;
+    let mut content = String::new();
+    let mut description = String::new();
+
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if local == "item" {
+                    in_item = true;
+                    title.clear();
+                    link.clear();
+                    pub_date = None;
+                    content.clear();
+                    description.clear();
+                } else if in_item {
+                    current_tag = local;
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if in_item {
+                    let raw = String::from_utf8_lossy(&t);
+                    let val = unescape_xml_entities(&raw);
+                    match current_tag.as_str() {
+                        "title" if title.is_empty() => title = val,
+                        "link" if link.is_empty() => link = val,
+                        "pubDate" if pub_date.is_none() => pub_date = Some(val),
+                        "encoded" => content.push_str(&val),
+                        "description" => description.push_str(&val),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::CData(c)) => {
+                if in_item {
+                    let val = String::from_utf8_lossy(&c).into_owned();
+                    match current_tag.as_str() {
+                        "title" if title.is_empty() => title = unescape_xml_entities(&val),
+                        "encoded" => content.push_str(&val),
+                        "description" => description.push_str(&val),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if local == "item" && in_item {
+                    in_item = false;
+                    let body = if !content.is_empty() {
+                        &content
+                    } else {
+                        &description
+                    };
+                    if !title.to_ascii_lowercase().starts_with("updates digest") {
+                        let raw_magnet = MAGNET_IN_HTML_RE
+                            .captures(body)
+                            .map(|c| unescape_xml_entities(&c[1]));
+                        if let Some(norm_ih) = normalize_btih(None, raw_magnet.as_deref()) {
+                            let boosted =
+                                build_boosted_magnet(&norm_ih, &title, raw_magnet.as_deref());
+                            let size_bytes = FITGIRL_SIZE_RE
+                                .captures(body)
+                                .map(|c| parse_human_size_bytes(&c[1]))
+                                .unwrap_or(0);
+                            items.push(finalize_item(SearchResultItem {
+                                indexer_id: "fitgirl".to_string(),
+                                indexer_name: "FitGirl Repacks".to_string(),
+                                title: title.clone(),
+                                download_url: boosted.clone(),
+                                magnet_url: Some(boosted),
+                                info_hash: Some(norm_ih),
+                                size_bytes,
+                                seeders: 0,
+                                leechers: 0,
+                                publish_date: pub_date.take(),
+                                category: Some("Games".to_string()),
+                                details_url: (!link.is_empty()).then(|| link.clone()),
+                                sources: Vec::new(),
+                                verified: true,
+                                suspicious: false,
+                                health_score: 0,
+                                quality_tags: Vec::new(),
+                                created_unix: None,
+                                relevance: 0,
+                            }));
+                        }
+                    }
+                }
+                current_tag.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("FitGirl RSS parse error: {}", e),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(items)
+}
+
+pub async fn query_fitgirl(
+    client: &reqwest::Client,
+    query: &str,
+    plan: FetchPlan,
+) -> Result<Vec<SearchResultItem>> {
+    let mut items = fetch_pages(plan.pages(1, 3), |page| {
+        let mut url = url::Url::parse("https://fitgirl-repacks.site/").expect("static url");
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("s", query);
+            qp.append_pair("feed", "rss2");
+            if page > 0 {
+                qp.append_pair("paged", &(page + 1).to_string());
+            }
+        }
+        let rb = client.get(url);
+        async move { parse_fitgirl_rss(&fetch_text(rb, "FitGirl Repacks").await?) }
+    })
+    .await?;
+    items.truncate(plan.cap);
+    Ok(items)
+}
+
+// ============================================================================
+// User-Extensible Torznab (Prowlarr / Jackett) & Cardigann v11/v12 YAML
+// ============================================================================
+
+/// Standard Torznab / Newznab category IDs when the user didn't pin per-indexer categories.
+fn torznab_default_cats(category: SearchCategory) -> Option<&'static str> {
+    match category {
+        SearchCategory::All => None,
+        SearchCategory::Video => Some("2000,5000"),
+        SearchCategory::Audio => Some("3000"),
+        SearchCategory::Software => Some("4000"),
+        SearchCategory::Games => Some("1000,4050"),
+        SearchCategory::Anime => Some("5070"),
+        SearchCategory::Books => Some("7000"),
+    }
+}
+
+/// Queries a single user-configured Prowlarr or Jackett Torznab endpoint and parses its RSS/Torznab XML.
+pub async fn query_torznab_indexer(
+    indexer: &TorznabIndexerConfig,
+    query: &str,
+    bound_interface: Option<&str>,
+    global_proxy: Option<&str>,
+) -> Result<Vec<SearchResultItem>> {
+    query_torznab_indexer_with_plan(
+        indexer,
+        query,
+        SearchCategory::All,
+        FetchPlan { deep: false, cap: 100 },
+        bound_interface,
+        global_proxy,
+    )
+    .await
+}
+
+pub async fn query_torznab_indexer_with_plan(
+    indexer: &TorznabIndexerConfig,
+    query: &str,
+    category: SearchCategory,
+    plan: FetchPlan,
+    bound_interface: Option<&str>,
+    global_proxy: Option<&str>,
+) -> Result<Vec<SearchResultItem>> {
+    if !indexer.enabled {
+        return Ok(Vec::new());
+    }
+
+    let timeout_secs = if plan.deep { 14 } else { 10 };
+    let client = build_bound_http_client(
+        bound_interface,
+        indexer.proxy_url.as_deref().or(global_proxy),
+        timeout_secs,
+    )?;
+
+    let mut url = url::Url::parse(indexer.base_url.trim())
+        .with_context(|| format!("Invalid Torznab URL for '{}'", indexer.name))?;
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("t", "search");
+        qp.append_pair("q", query);
+        qp.append_pair("limit", &plan.cap.min(if plan.deep { 250 } else { 100 }).to_string());
+        if !indexer.api_key.trim().is_empty() {
+            qp.append_pair("apikey", indexer.api_key.trim());
+        }
+        if !indexer.categories.is_empty() {
+            let cats = indexer
+                .categories
+                .iter()
+                .map(|c| c.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            qp.append_pair("cat", &cats);
+        } else if let Some(cats) = torznab_default_cats(category) {
+            qp.append_pair("cat", cats);
+        }
+    }
+
+    let label = format!("Torznab '{}'", indexer.name);
+    let xml = fetch_text(client.get(url), &label).await?;
+    let mut items = parse_torznab_xml(&xml, &indexer.id, &indexer.name)?;
+    items.truncate(plan.cap);
+    Ok(items)
+}
+
+/// Parses standard Torznab / Newznab / RSS 2.0 XML (`<item>` + `<torznab:attr name="..." value="..."/>`).
+pub fn parse_torznab_xml(
+    xml: &str,
+    indexer_id: &str,
+    indexer_name: &str,
+) -> Result<Vec<SearchResultItem>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut items = Vec::new();
+    let mut in_item = false;
+    let mut current_tag = String::new();
+
+    let mut title = String::new();
+    let mut link = String::new();
+    let mut comments = String::new();
+    let mut pub_date = None;
+    let mut category = None;
+    let mut size_bytes: u64 = 0;
+    let mut seeders: u32 = 0;
+    let mut leechers: u32 = 0;
+    let mut peers: Option<u32> = None;
+    let mut magnet_url: Option<String> = None;
+    let mut info_hash: Option<String> = None;
+    let mut enclosure_url: Option<String> = None;
+
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if name == "item" {
+                    in_item = true;
+                    title.clear();
+                    link.clear();
+                    comments.clear();
+                    pub_date = None;
+                    category = None;
+                    size_bytes = 0;
+                    seeders = 0;
+                    leechers = 0;
+                    peers = None;
+                    magnet_url = None;
+                    info_hash = None;
+                    enclosure_url = None;
+                } else if in_item {
+                    current_tag = name.clone();
+                    if name == "enclosure" || name == "attr" {
+                        handle_torznab_attrs(
+                            &e,
+                            &name,
+                            &mut enclosure_url,
+                            &mut size_bytes,
+                            &mut seeders,
+                            &mut leechers,
+                            &mut peers,
+                            &mut magnet_url,
+                            &mut info_hash,
+                            &mut category,
+                        );
+                    }
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if in_item {
+                    let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                    if name == "enclosure" || name == "attr" {
+                        handle_torznab_attrs(
+                            &e,
+                            &name,
+                            &mut enclosure_url,
+                            &mut size_bytes,
+                            &mut seeders,
+                            &mut leechers,
+                            &mut peers,
+                            &mut magnet_url,
+                            &mut info_hash,
+                            &mut category,
+                        );
+                    }
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if in_item {
+                    let raw = String::from_utf8_lossy(&t);
+                    let val = quick_xml::escape::unescape(&raw)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| raw.into_owned());
+                    match current_tag.as_str() {
+                        "title" if title.is_empty() => title = val,
+                        "link" if link.is_empty() => link = val,
+                        "comments" if comments.is_empty() => comments = val,
+                        "pubDate" => pub_date = Some(val),
+                        "size" if size_bytes == 0 => {
+                            size_bytes = val.parse().unwrap_or(0);
+                        }
+                        "category" if category.is_none() => category = Some(val),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::CData(c)) => {
+                if in_item {
+                    let val = String::from_utf8_lossy(&c).into_owned();
+                    match current_tag.as_str() {
+                        "title" if title.is_empty() => title = val,
+                        "link" if link.is_empty() => link = val,
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if name == "item" && in_item {
+                    in_item = false;
+                    if leechers == 0 {
+                        if let Some(p) = peers {
+                            leechers = p.saturating_sub(seeders);
+                        }
+                    }
+                    if link.starts_with("magnet:") && magnet_url.is_none() {
+                        magnet_url = Some(link.clone());
+                    }
+                    let dl = magnet_url
+                        .clone()
+                        .or_else(|| enclosure_url.clone())
+                        .unwrap_or_else(|| link.clone());
+
+                    if !title.is_empty() && !dl.is_empty() {
+                        items.push(finalize_item(SearchResultItem {
+                            indexer_id: indexer_id.to_string(),
+                            indexer_name: indexer_name.to_string(),
+                            title: title.clone(),
+                            download_url: dl,
+                            magnet_url: magnet_url.take(),
+                            info_hash: info_hash.take(),
+                            size_bytes,
+                            seeders,
+                            leechers,
+                            publish_date: pub_date.take(),
+                            category: category.take(),
+                            details_url: if comments.is_empty() {
+                                None
+                            } else {
+                                Some(comments.clone())
+                            },
+                            sources: Vec::new(),
+                            verified: false,
+                            suspicious: false,
+                            health_score: 0,
+                            quality_tags: Vec::new(),
+                            created_unix: None,
+                            relevance: 0,
+                        }));
+                    }
+                }
+                current_tag.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("XML parse error on '{}': {}", indexer_name, e),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    Ok(items)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_torznab_attrs(
+    e: &quick_xml::events::BytesStart<'_>,
+    tag_name: &str,
+    enclosure_url: &mut Option<String>,
+    size_bytes: &mut u64,
+    seeders: &mut u32,
+    leechers: &mut u32,
+    peers: &mut Option<u32>,
+    magnet_url: &mut Option<String>,
+    info_hash: &mut Option<String>,
+    category: &mut Option<String>,
+) {
+    if tag_name == "enclosure" {
+        for attr in e.attributes().flatten() {
+            let k = String::from_utf8_lossy(attr.key.as_ref());
+            let v = attr.unescape_value().unwrap_or_default().into_owned();
+            if k == "url" && !v.is_empty() {
+                *enclosure_url = Some(v);
+            } else if k == "length" && *size_bytes == 0 {
+                *size_bytes = v.parse().unwrap_or(0);
+            }
+        }
+    } else if tag_name == "attr" {
+        let mut attr_name = String::new();
+        let mut attr_val = String::new();
+        for attr in e.attributes().flatten() {
+            let k = String::from_utf8_lossy(attr.key.as_ref());
+            let v = attr.unescape_value().unwrap_or_default().into_owned();
+            if k == "name" {
+                attr_name = v;
+            } else if k == "value" {
+                attr_val = v;
+            }
+        }
+        match attr_name.as_str() {
+            "seeders" => *seeders = attr_val.parse().unwrap_or(0),
+            "leechers" => *leechers = attr_val.parse().unwrap_or(0),
+            "peers" => *peers = attr_val.parse().ok(),
+            "size" if *size_bytes == 0 => *size_bytes = attr_val.parse().unwrap_or(0),
+            "magneturl" if !attr_val.is_empty() => *magnet_url = Some(attr_val),
+            "infohash" if !attr_val.is_empty() => *info_hash = Some(attr_val),
+            "category" if category.is_none() => *category = Some(attr_val),
+            _ => {}
+        }
+    }
+}
+
+/// Evaluates a user-supplied Cardigann v11/v12 YAML definition against a query.
+pub async fn evaluate_cardigann_yaml(
+    yaml_source: &str,
+    query: &str,
+    bound_interface: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<Vec<SearchResultItem>> {
+    let def: CardigannYamlDefinition =
+        serde_yaml::from_str(yaml_source).context("Invalid Cardigann YAML schema")?;
+    let base = def
+        .links
+        .first()
+        .context("Cardigann YAML missing 'links' base URL")?
+        .trim_end_matches('/');
+
+    let client = build_bound_http_client(bound_interface, proxy_url, 10)?;
+    let mut results = Vec::new();
+
+    for p in &def.search.paths {
+        let path_rendered = p.path.replace("{{ .Keywords }}", &urlencoding::encode(query));
+        let mut url = url::Url::parse(&format!("{}/{}", base, path_rendered.trim_start_matches('/')))?;
+        if !def.search.inputs.is_empty() {
+            let mut qp = url.query_pairs_mut();
+            for (k, v) in &def.search.inputs {
+                let rendered = v.replace("{{ .Keywords }}", query);
+                qp.append_pair(k, &rendered);
+            }
+        }
+
+        let Ok(body) = fetch_text(client.get(url), &def.name).await else {
+            continue;
+        };
+        let resp_kind = p
+            .response
+            .as_ref()
+            .map(|r| r.kind.to_ascii_lowercase())
+            .unwrap_or_else(|| "html".to_string());
+
+        if resp_kind == "json" {
+            results.extend(extract_cardigann_json(&def, &body)?);
+        } else if resp_kind == "xml" {
+            results.extend(parse_torznab_xml(&body, &def.id, &def.name)?);
+        } else {
+            results.extend(extract_cardigann_html(&def, base, &body));
+        }
+    }
+
+    Ok(results)
+}
+
+fn extract_cardigann_json(
+    def: &CardigannYamlDefinition,
+    body: &str,
+) -> Result<Vec<SearchResultItem>> {
+    let root: serde_json::Value = serde_json::from_str(body)?;
+    let rows_val = json_dot_lookup(&root, &def.search.rows.selector).unwrap_or(&root);
+    let Some(arr) = rows_val.as_array() else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::new();
+    for row in arr {
+        let get_str = |field: &str| -> Option<String> {
+            let f = def.search.fields.get(field)?;
+            if let Some(ref sel) = f.selector {
+                let v = json_dot_lookup(row, sel)?;
+                match v {
+                    serde_json::Value::String(s) => Some(s.clone()),
+                    serde_json::Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                }
+            } else {
+                f.text.clone()
+            }
+        };
+
+        let title = get_str("title").unwrap_or_default();
+        let info_hash = get_str("infohash");
+        let magnet = get_str("magnet").or_else(|| {
+            info_hash.as_ref().map(|ih| {
+                format!(
+                    "magnet:?xt=urn:btih:{}&dn={}",
+                    ih,
+                    urlencoding::encode(&title)
+                )
+            })
+        });
+        let dl = magnet
+            .clone()
+            .or_else(|| get_str("download"))
+            .unwrap_or_default();
+        if title.is_empty() || dl.is_empty() {
+            continue;
+        }
+        let size_bytes = get_str("size")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let seeders = get_str("seeders")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let leechers = get_str("leechers")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+
+        out.push(finalize_item(SearchResultItem {
+            indexer_id: def.id.clone(),
+            indexer_name: def.name.clone(),
+            title,
+            download_url: dl,
+            magnet_url: magnet,
+            info_hash,
+            size_bytes,
+            seeders,
+            leechers,
+            publish_date: get_str("date"),
+            category: get_str("category"),
+            details_url: get_str("details"),
+            sources: Vec::new(),
+            verified: false,
+            suspicious: false,
+            health_score: 0,
+            quality_tags: Vec::new(),
+            created_unix: None,
+            relevance: 0,
+        }));
+    }
+    Ok(out)
+}
+
+fn json_dot_lookup<'a>(val: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    let trimmed = path.trim().trim_start_matches('.');
+    if trimmed.is_empty() || trimmed == "$" {
+        return Some(val);
+    }
+    let mut cur = val;
+    for part in trimmed.split('.') {
+        cur = cur.get(part)?;
+    }
+    Some(cur)
+}
+
+fn extract_cardigann_html(
+    def: &CardigannYamlDefinition,
+    base_url: &str,
+    html: &str,
+) -> Vec<SearchResultItem> {
+    let tr_re = Regex::new(r"(?is)<tr[^>]*>(.*?)</tr>").unwrap();
+    let magnet_re = Regex::new(r#"(?i)href=["'](magnet:\?xt=urn:btih:[^"']+)["']"#).unwrap();
+    let torrent_re = Regex::new(r#"(?i)href=["']([^"']+\.torrent[^"']*)["']"#).unwrap();
+    let tag_strip_re = Regex::new(r"(?is)<[^>]+>").unwrap();
+
+    let mut out = Vec::new();
+    for cap in tr_re.captures_iter(html) {
+        let row_html = &cap[1];
+        let magnet = magnet_re.captures(row_html).map(|c| c[1].to_string());
+        let torrent_href = torrent_re.captures(row_html).map(|c| {
+            let raw = &c[1];
+            if raw.starts_with("http") {
+                raw.to_string()
+            } else {
+                format!("{}/{}", base_url, raw.trim_start_matches('/'))
+            }
+        });
+
+        let Some(dl) = magnet.clone().or(torrent_href) else {
+            continue;
+        };
+
+        let plain = tag_strip_re
+            .replace_all(row_html, " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if plain.is_empty() {
+            continue;
+        }
+        out.push(finalize_item(SearchResultItem {
+            indexer_id: def.id.clone(),
+            indexer_name: def.name.clone(),
+            title: plain.chars().take(160).collect(),
+            download_url: dl,
+            magnet_url: magnet,
+            info_hash: None,
+            size_bytes: 0,
+            seeders: 0,
+            leechers: 0,
+            publish_date: None,
+            category: None,
+            details_url: None,
+            sources: Vec::new(),
+            verified: false,
+            suspicious: false,
+            health_score: 0,
+            quality_tags: Vec::new(),
+            created_unix: None,
+            relevance: 0,
+        }));
+    }
+    out
+}
+
+// ============================================================================
+// Cross-Engine BTIH Deduplicator, Corroboration Merger & Multi-Sort Engine
+// ============================================================================
+
+pub fn deduplicate_and_rank_results(
+    raw_items: Vec<SearchResultItem>,
+    sort_by: &str,
+    min_seeders: u32,
+) -> Vec<SearchResultItem> {
+    let mut by_hash: HashMap<String, usize> = HashMap::new();
+    let mut merged: Vec<SearchResultItem> = Vec::with_capacity(raw_items.len());
+    let mut provider_ids_by_idx: Vec<HashSet<String>> = Vec::with_capacity(raw_items.len());
+
+    for item in raw_items {
+        let item = finalize_item(item);
+        if let Some(ref ih) = item.info_hash {
+            if let Some(&existing_idx) = by_hash.get(ih) {
+                let dst = &mut merged[existing_idx];
+                provider_ids_by_idx[existing_idx].insert(item.indexer_id.clone());
+                for src in item.sources {
+                    if !dst.sources.contains(&src) {
+                        dst.sources.push(src);
+                    }
+                }
+                if item.seeders > dst.seeders {
+                    dst.seeders = item.seeders;
+                }
+                if item.leechers > dst.leechers {
+                    dst.leechers = item.leechers;
+                }
+                if dst.size_bytes == 0 && item.size_bytes > 0 {
+                    dst.size_bytes = item.size_bytes;
+                }
+                if item.title.len() > dst.title.len() && dst.title.len() < 24 {
+                    dst.title = item.title;
+                    dst.quality_tags = extract_quality_tags(&dst.title);
+                }
+                if item.relevance > dst.relevance {
+                    dst.relevance = item.relevance;
+                }
+                if dst.category.is_none() {
+                    dst.category = item.category;
+                }
+                if dst.details_url.is_none() {
+                    dst.details_url = item.details_url;
+                }
+                if dst.created_unix.is_none() {
+                    dst.created_unix = item.created_unix;
+                }
+                if dst.publish_date.is_none() {
+                    dst.publish_date = item.publish_date;
+                }
+                dst.verified = dst.verified
+                    || item.verified
+                    || provider_ids_by_idx[existing_idx].len() >= 2;
+                dst.suspicious = dst.suspicious || item.suspicious;
+                dst.health_score = compute_health_score(
+                    dst.seeders,
+                    dst.leechers,
+                    dst.sources.len(),
+                    dst.verified,
+                    dst.suspicious,
+                );
+                continue;
+            }
+            let idx = merged.len();
+            by_hash.insert(ih.clone(), idx);
+            let mut pid_set = HashSet::new();
+            pid_set.insert(item.indexer_id.clone());
+            provider_ids_by_idx.push(pid_set);
+            merged.push(item);
+        } else {
+            let mut pid_set = HashSet::new();
+            pid_set.insert(item.indexer_id.clone());
+            provider_ids_by_idx.push(pid_set);
+            merged.push(item);
+        }
+    }
+
+    if min_seeders > 0 {
+        merged.retain(|i| i.seeders >= min_seeders);
+    }
+
+    sort_search_items(&mut merged, sort_by);
+    merged
+}
+
+pub fn sort_search_items(items: &mut [SearchResultItem], sort_by: &str) {
+    match sort_by {
+        "relevance" => items.sort_by(|a, b| {
+            a.suspicious
+                .cmp(&b.suspicious)
+                .then_with(|| {
+                    best_match_score(b)
+                        .partial_cmp(&best_match_score(a))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| b.relevance.cmp(&a.relevance))
+                .then_with(|| b.seeders.cmp(&a.seeders))
+        }),
+        "health" => items.sort_by(|a, b| {
+            a.suspicious
+                .cmp(&b.suspicious)
+                .then_with(|| b.health_score.cmp(&a.health_score))
+                .then_with(|| b.seeders.cmp(&a.seeders))
+        }),
+        "size_desc" => items.sort_by(|a, b| {
+            b.size_bytes
+                .cmp(&a.size_bytes)
+                .then_with(|| b.seeders.cmp(&a.seeders))
+        }),
+        "size_asc" => items.sort_by(|a, b| {
+            a.size_bytes
+                .cmp(&b.size_bytes)
+                .then_with(|| b.seeders.cmp(&a.seeders))
+        }),
+        "newest" => items.sort_by(|a, b| {
+            b.created_unix
+                .unwrap_or(0)
+                .cmp(&a.created_unix.unwrap_or(0))
+                .then_with(|| b.seeders.cmp(&a.seeders))
+        }),
+        _ => items.sort_by(|a, b| {
+            a.suspicious
+                .cmp(&b.suspicious)
+                .then_with(|| b.seeders.cmp(&a.seeders))
+                .then_with(|| b.health_score.cmp(&a.health_score))
+                .then_with(|| b.relevance.cmp(&a.relevance))
+        }),
+    }
+}
+
+async fn run_fanout_pass(
+    builtin_providers: &[BuiltinProviderConfig],
+    torznab_indexers: &[TorznabIndexerConfig],
+    cardigann_yamls: &[String],
+    query: &str,
+    category: SearchCategory,
+    plan: FetchPlan,
+    bound_interface: Option<String>,
+    global_proxy: Option<String>,
+) -> (Vec<ProviderSearchStat>, Vec<SearchResultItem>) {
+    let builtin_timeout = Duration::from_secs(if plan.deep { 12 } else { 6 });
+    let custom_timeout = Duration::from_secs(if plan.deep { 14 } else { 8 });
+    let mut handles: Vec<tokio::task::JoinHandle<(ProviderSearchStat, Vec<SearchResultItem>)>> =
+        Vec::new();
+
+    let shared_client = build_bound_http_client(
+        bound_interface.as_deref(),
+        global_proxy.as_deref(),
+        if plan.deep { 11 } else { 6 },
+    )
+    .ok();
+
+    for provider in builtin_providers
+        .iter()
+        .filter(|p| p.enabled && provider_supports_category(&p.id, category))
+        .cloned()
+    {
+        let q = query.to_string();
+        let client_opt = shared_client.clone();
+        handles.push(tokio::spawn(async move {
+            let t0 = Instant::now();
+            let Some(client) = client_opt else {
+                return (
+                    ProviderSearchStat {
+                        provider_id: provider.id,
+                        provider_name: provider.name,
+                        ok: false,
+                        result_count: 0,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        error: Some("Failed to initialize bound HTTP client".to_string()),
+                    },
+                    Vec::new(),
+                );
+            };
+
+            let fut = async {
+                match provider.id.as_str() {
+                    "knaben" => query_knaben(&client, &q, category, plan).await,
+                    "bitsearch" => query_bitsearch(&client, &q, category, plan).await,
+                    "torrents_csv" => query_torrents_csv(&client, &q, plan).await,
+                    "apibay" => query_apibay(&client, &q, category, plan).await,
+                    "nyaa" => query_nyaa(&client, &q, category, plan).await,
+                    "archive_org" => query_archive_org(&client, &q, category, plan).await,
+                    "subsplease" => query_subsplease(&client, &q, plan).await,
+                    "tokyotosho" => query_tokyotosho(&client, &q, plan).await,
+                    "dmhy" => query_dmhy(&client, &q, plan).await,
+                    "acg_rip" => query_acg_rip(&client, &q, plan).await,
+                    "mikan" => query_mikan(&client, &q, plan).await,
+                    "fitgirl" => query_fitgirl(&client, &q, plan).await,
+                    other => bail!("Unknown built-in provider '{}'", other),
+                }
+            };
+
+            match tokio::time::timeout(builtin_timeout, fut).await {
+                Ok(Ok(items)) => (
+                    ProviderSearchStat {
+                        provider_id: provider.id,
+                        provider_name: provider.name,
+                        ok: true,
+                        result_count: items.len(),
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        error: None,
+                    },
+                    items,
+                ),
+                Ok(Err(e)) => (
+                    ProviderSearchStat {
+                        provider_id: provider.id,
+                        provider_name: provider.name,
+                        ok: false,
+                        result_count: 0,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        error: Some(e.to_string()),
+                    },
+                    Vec::new(),
+                ),
+                Err(_) => (
+                    ProviderSearchStat {
+                        provider_id: provider.id,
+                        provider_name: provider.name,
+                        ok: false,
+                        result_count: 0,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        error: Some(format!("Timed out ({}s)", builtin_timeout.as_secs())),
+                    },
+                    Vec::new(),
+                ),
+            }
+        }));
+    }
+
+    for idx in torznab_indexers.iter().filter(|i| i.enabled).cloned() {
+        let q = query.to_string();
+        let bi = bound_interface.clone();
+        let gp = global_proxy.clone();
+        handles.push(tokio::spawn(async move {
+            let t0 = Instant::now();
+            match tokio::time::timeout(
+                custom_timeout,
+                query_torznab_indexer_with_plan(
+                    &idx,
+                    &q,
+                    category,
+                    plan,
+                    bi.as_deref(),
+                    gp.as_deref(),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(items)) => (
+                    ProviderSearchStat {
+                        provider_id: idx.id,
+                        provider_name: idx.name,
+                        ok: true,
+                        result_count: items.len(),
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        error: None,
+                    },
+                    items,
+                ),
+                Ok(Err(e)) => (
+                    ProviderSearchStat {
+                        provider_id: idx.id,
+                        provider_name: idx.name,
+                        ok: false,
+                        result_count: 0,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        error: Some(e.to_string()),
+                    },
+                    Vec::new(),
+                ),
+                Err(_) => (
+                    ProviderSearchStat {
+                        provider_id: idx.id,
+                        provider_name: idx.name,
+                        ok: false,
+                        result_count: 0,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        error: Some(format!("Timed out ({}s)", custom_timeout.as_secs())),
+                    },
+                    Vec::new(),
+                ),
+            }
+        }));
+    }
+
+    for (i, yaml) in cardigann_yamls.iter().cloned().enumerate() {
+        let q = query.to_string();
+        let bi = bound_interface.clone();
+        let gp = global_proxy.clone();
+        handles.push(tokio::spawn(async move {
+            let t0 = Instant::now();
+            let pid = format!("cardigann_{}", i + 1);
+            let pname = format!("Cardigann #{}", i + 1);
+            match tokio::time::timeout(
+                custom_timeout,
+                evaluate_cardigann_yaml(&yaml, &q, bi.as_deref(), gp.as_deref()),
+            )
+            .await
+            {
+                Ok(Ok(items)) => (
+                    ProviderSearchStat {
+                        provider_id: pid,
+                        provider_name: items
+                            .first()
+                            .map(|x| x.indexer_name.clone())
+                            .unwrap_or(pname),
+                        ok: true,
+                        result_count: items.len(),
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        error: None,
+                    },
+                    items,
+                ),
+                Ok(Err(e)) => (
+                    ProviderSearchStat {
+                        provider_id: pid,
+                        provider_name: pname,
+                        ok: false,
+                        result_count: 0,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        error: Some(e.to_string()),
+                    },
+                    Vec::new(),
+                ),
+                Err(_) => (
+                    ProviderSearchStat {
+                        provider_id: pid,
+                        provider_name: pname,
+                        ok: false,
+                        result_count: 0,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        error: Some(format!("Timed out ({}s)", custom_timeout.as_secs())),
+                    },
+                    Vec::new(),
+                ),
+            }
+        }));
+    }
+
+    let mut raw_items = Vec::new();
+    let mut provider_stats = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok((stat, items)) = h.await {
+            provider_stats.push(stat);
+            raw_items.extend(items);
+        }
+    }
+    (provider_stats, raw_items)
+}
+
+fn merge_provider_stats(dst: &mut Vec<ProviderSearchStat>, extra: Vec<ProviderSearchStat>) {
+    for s in extra {
+        if let Some(existing) = dst.iter_mut().find(|d| d.provider_id == s.provider_id) {
+            existing.ok = existing.ok || s.ok;
+            existing.result_count += s.result_count;
+            existing.elapsed_ms = existing.elapsed_ms.max(s.elapsed_ms);
+            if existing.ok {
+                existing.error = None;
+            } else if existing.error.is_none() {
+                existing.error = s.error;
+            }
+        } else {
+            dst.push(s);
+        }
+    }
+}
+
+/// Full concurrent meta-search fan-out across enabled built-in free providers, Torznab endpoints, and Cardigann YAMLs.
+pub async fn search_all_sources(
+    builtin_providers: &[BuiltinProviderConfig],
+    torznab_indexers: &[TorznabIndexerConfig],
+    cardigann_yamls: &[String],
+    req: &SearchQueryRequest,
+    bound_interface: Option<String>,
+    global_proxy: Option<String>,
+) -> SearchResponse {
+    let started = Instant::now();
+    let query_trimmed = req.query.trim().to_string();
+    let category = req.category;
+    let default_cap = if req.deep { 250 } else { 80 };
+    let cap = req.limit_per_provider.unwrap_or(default_cap).clamp(10, 300);
+    let plan = FetchPlan { deep: req.deep, cap };
+    let sort_by = req.sort_by.as_deref().unwrap_or("relevance");
+    let min_seeders = req.min_seeders.unwrap_or(0);
+
+    if query_trimmed.is_empty() {
+        return SearchResponse {
+            query: query_trimmed,
+            category,
+            total_raw_hits: 0,
+            elapsed_ms: 0,
+            cached: false,
+            items: Vec::new(),
+            provider_stats: Vec::new(),
+            deep: req.deep,
+            query_variants: Vec::new(),
+        };
+    }
+
+    let direct_btih = detect_direct_btih(&query_trimmed);
+    let direct_dn = if query_trimmed.to_ascii_lowercase().starts_with("magnet:") {
+        extract_magnet_param(&query_trimmed, "dn")
+    } else {
+        None
+    };
+
+    let candidate_variants = if let Some(ref ih) = direct_btih {
+        let mut v = vec![ih.clone()];
+        if let Some(ref dn) = direct_dn {
+            let folded = fold_search_text(dn);
+            if !folded.is_empty() && folded != *ih {
+                v.push(folded);
+            }
+        }
+        v
+    } else {
+        build_query_variants(&query_trimmed)
+    };
+
+    let mut executed_variants = Vec::new();
+    let mut provider_stats = Vec::new();
+    let mut raw_items = Vec::new();
+
+    if req.deep && candidate_variants.len() > 1 {
+        executed_variants.extend(candidate_variants.clone());
+        let passes = futures::future::join_all(candidate_variants.iter().map(|vq| {
+            run_fanout_pass(
+                builtin_providers,
+                torznab_indexers,
+                cardigann_yamls,
+                vq,
+                category,
+                plan,
+                bound_interface.clone(),
+                global_proxy.clone(),
+            )
+        }))
+        .await;
+        for (stats, items) in passes {
+            merge_provider_stats(&mut provider_stats, stats);
+            raw_items.extend(items);
+        }
+    } else {
+        let primary = &candidate_variants[0];
+        executed_variants.push(primary.clone());
+        let (stats, items) = run_fanout_pass(
+            builtin_providers,
+            torznab_indexers,
+            cardigann_yamls,
+            primary,
+            category,
+            plan,
+            bound_interface.clone(),
+            global_proxy.clone(),
+        )
+        .await;
+        provider_stats = stats;
+        raw_items = items;
+
+        // Adaptive zero-hit fallback: retry with punctuation-folded query when the exact string missed.
+        if raw_items.is_empty() && candidate_variants.len() > 1 {
+            let fallback = &candidate_variants[1];
+            executed_variants.push(fallback.clone());
+            let (fb_stats, fb_items) = run_fanout_pass(
+                builtin_providers,
+                torznab_indexers,
+                cardigann_yamls,
+                fallback,
+                category,
+                plan,
+                bound_interface,
+                global_proxy,
+            )
+            .await;
+            merge_provider_stats(&mut provider_stats, fb_stats);
+            raw_items.extend(fb_items);
+        }
+    }
+
+    // If the user searched a magnet URI or info-hash directly and no index knew it, still offer a direct magnet grab.
+    if let Some(ref ih) = direct_btih {
+        let has_exact = raw_items
+            .iter()
+            .any(|it| it.info_hash.as_deref() == Some(ih.as_str()));
+        if !has_exact {
+            let title = direct_dn
+                .clone()
+                .unwrap_or_else(|| format!("Direct InfoHash {}", &ih[..12]));
+            let existing = query_trimmed
+                .to_ascii_lowercase()
+                .starts_with("magnet:")
+                .then_some(query_trimmed.as_str());
+            let boosted = build_boosted_magnet(ih, &title, existing);
+            raw_items.push(finalize_item(SearchResultItem {
+                indexer_id: "direct_btih".to_string(),
+                indexer_name: "Direct Magnet / InfoHash".to_string(),
+                title,
+                download_url: boosted.clone(),
+                magnet_url: Some(boosted),
+                info_hash: Some(ih.clone()),
+                size_bytes: extract_magnet_param(&query_trimmed, "xl")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0),
+                seeders: 0,
+                leechers: 0,
+                publish_date: None,
+                category: None,
+                details_url: None,
+                sources: Vec::new(),
+                verified: false,
+                suspicious: false,
+                health_score: 0,
+                quality_tags: Vec::new(),
+                created_unix: None,
+                relevance: 100,
+            }));
+        }
+    }
+
+    let relevance_query = direct_dn.as_deref().unwrap_or(&query_trimmed);
+    for item in &mut raw_items {
+        if direct_btih.as_deref().is_some()
+            && item.info_hash.as_deref() == direct_btih.as_deref()
+        {
+            item.relevance = 100;
+        } else {
+            item.relevance = compute_relevance(relevance_query, &item.title);
+        }
+    }
+
+    let total_raw_hits = raw_items.len();
+    let items = deduplicate_and_rank_results(raw_items, sort_by, min_seeders);
+
+    SearchResponse {
+        query: query_trimmed,
+        category,
+        total_raw_hits,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        cached: false,
+        items,
+        provider_stats,
+        deep: req.deep,
+        query_variants: executed_variants,
+    }
+}
+
+/// Legacy helper preserved for backward compatibility.
+pub async fn search_all_indexers(
+    torznab_indexers: &[TorznabIndexerConfig],
+    cardigann_yamls: &[String],
+    query: &str,
+    bound_interface: Option<String>,
+    global_proxy: Option<String>,
+) -> Vec<SearchResultItem> {
+    let req = SearchQueryRequest {
+        query: query.to_string(),
+        ..Default::default()
+    };
+    search_all_sources(
+        &default_builtin_providers(),
+        torznab_indexers,
+        cardigann_yamls,
+        &req,
+        bound_interface,
+        global_proxy,
+    )
+    .await
+    .items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_torznab_xml_extracts_seeders_size_and_magnet() {
+        let sample = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+          <channel>
+            <item>
+              <title>Ubuntu 26.04 LTS ARM64 Desktop ISO</title>
+              <link>https://releases.ubuntu.com/26.04/ubuntu.iso.torrent</link>
+              <size>5368709120</size>
+              <torznab:attr name="seeders" value="412" />
+              <torznab:attr name="peers" value="430" />
+              <torznab:attr name="infohash" value="cab507494d02ebb1178b38f2e9d7be299c86b862" />
+              <torznab:attr name="magneturl" value="magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862" />
+            </item>
+          </channel>
+        </rss>"#;
+
+        let items = parse_torznab_xml(sample, "prowlarr-1", "Ubuntu Mirror").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Ubuntu 26.04 LTS ARM64 Desktop ISO");
+        assert_eq!(items[0].seeders, 412);
+        assert_eq!(items[0].leechers, 18);
+        assert_eq!(items[0].size_bytes, 5_368_709_120);
+        assert!(items[0].download_url.starts_with("magnet:?xt=urn:btih:"));
+    }
+
+    #[test]
+    fn test_cardigann_json_extractor() {
+        let yaml = r#"
+id: archive-org
+name: Internet Archive Public Domain
+links:
+  - https://archive.org
+search:
+  paths:
+    - path: advancedsearch.php
+      response:
+        type: json
+  rows:
+    selector: response.docs
+  fields:
+    title:
+      selector: title
+    infohash:
+      selector: btih
+    size:
+      selector: item_size
+    seeders:
+      selector: seeders
+"#;
+        let def: CardigannYamlDefinition = serde_yaml::from_str(yaml).unwrap();
+        let json = r#"{"response":{"docs":[{"title":"Big Buck Bunny 4K","btih":"11223344556677889900aabbccddeeff00112233","item_size":945000000,"seeders":88}]}}"#;
+        let items = extract_cardigann_json(&def, json).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].seeders, 88);
+        assert!(items[0].download_url.contains("11223344556677889900aabbccddeeff00112233"));
+    }
+
+    #[test]
+    fn test_default_builtin_providers_enables_all_twelve_verified_engines() {
+        let providers = default_builtin_providers();
+        let ids: Vec<&str> = providers.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "knaben",
+                "bitsearch",
+                "torrents_csv",
+                "apibay",
+                "nyaa",
+                "archive_org",
+                "subsplease",
+                "tokyotosho",
+                "dmhy",
+                "acg_rip",
+                "mikan",
+                "fitgirl",
+            ]
+        );
+        assert!(providers.iter().all(|p| p.enabled));
+    }
+
+    #[test]
+    fn test_reconcile_builtin_providers_preserves_toggles_and_appends_new_engines() {
+        let legacy = vec![
+            BuiltinProviderConfig {
+                id: "knaben".to_string(),
+                name: "Old Knaben Name".to_string(),
+                enabled: false,
+            },
+            BuiltinProviderConfig {
+                id: "nyaa".to_string(),
+                name: "Nyaa".to_string(),
+                enabled: true,
+            },
+            BuiltinProviderConfig {
+                id: "removed_legacy_engine".to_string(),
+                name: "Gone".to_string(),
+                enabled: true,
+            },
+        ];
+        let reconciled = reconcile_builtin_providers(&legacy);
+        assert_eq!(reconciled.len(), 12);
+        assert!(!reconciled.iter().find(|p| p.id == "knaben").unwrap().enabled);
+        assert_eq!(
+            reconciled.iter().find(|p| p.id == "knaben").unwrap().name,
+            "Knaben Meta-Index"
+        );
+        assert!(reconciled.iter().find(|p| p.id == "nyaa").unwrap().enabled);
+        assert!(reconciled.iter().find(|p| p.id == "fitgirl").unwrap().enabled);
+        assert!(!reconciled.iter().any(|p| p.id == "removed_legacy_engine"));
+    }
+
+    #[test]
+    fn test_base32_btih_decoding_and_direct_btih_detection() {
+        // DMHY base32 hash `RZHII4NSE3RRD233HN3UO3XMPA2AKLN5` == hex `8e4e8471b226e311eb7b3b77476eec7834052dbd`
+        let decoded = normalize_btih(Some("RZHII4NSE3RRD233HN3UO3XMPA2AKLN5"), None).unwrap();
+        assert_eq!(decoded, "8e4e8471b226e311eb7b3b77476eec7834052dbd");
+
+        let from_mag = detect_direct_btih(
+            "magnet:?xt=urn:btih:VLJ3XGIWPFSZPFC3WRVIL2UCEQFHAW2B&dn=Frieren",
+        )
+        .unwrap();
+        assert_eq!(from_mag.len(), 40);
+        assert!(from_mag.chars().all(|c| c.is_ascii_hexdigit()));
+
+        let boosted = build_boosted_magnet(
+            &decoded,
+            "Frieren",
+            Some("magnet:?xt=urn:btih:RZHII4NSE3RRD233HN3UO3XMPA2AKLN5&dn=Frieren"),
+        );
+        assert!(boosted.contains(&format!("urn:btih:{decoded}")));
+        assert!(detect_direct_btih("ubuntu 26.04").is_none());
+    }
+
+    #[test]
+    fn test_query_folding_variants_relevance_and_best_match_sort() {
+        assert_eq!(
+            fold_search_text("Spider-Man: Ocean's Eleven (2026)"),
+            "spider man oceans eleven 2026"
+        );
+        let variants = build_query_variants("Spider-Man: No Way Home");
+        assert_eq!(
+            variants,
+            vec![
+                "Spider-Man: No Way Home".to_string(),
+                "spider man no way home".to_string(),
+            ]
+        );
+        assert_eq!(build_query_variants("ubuntu"), vec!["ubuntu".to_string()]);
+
+        let exact = compute_relevance("big buck bunny", "Big.Buck.Bunny.2008.1080p.x265");
+        let partial = compute_relevance("big buck bunny", "Bunny.Girl.Senpai.1080p");
+        assert_eq!(exact, 100);
+        assert!(partial < 50);
+
+        let a = SearchResultItem {
+            title: "Bunny Girl Senpai".to_string(),
+            seeders: 500,
+            health_score: 85,
+            relevance: partial,
+            ..Default::default()
+        };
+        let b = SearchResultItem {
+            title: "Big Buck Bunny 1080p".to_string(),
+            seeders: 40,
+            health_score: 62,
+            relevance: exact,
+            ..Default::default()
+        };
+        let mut list = vec![a, b];
+        sort_search_items(&mut list, "relevance");
+        assert_eq!(list[0].title, "Big Buck Bunny 1080p");
+    }
+
+    #[test]
+    fn test_category_routing_filters_incompatible_niche_engines() {
+        assert!(!provider_supports_category("subsplease", SearchCategory::Software));
+        assert!(!provider_supports_category("fitgirl", SearchCategory::Anime));
+        assert!(provider_supports_category("subsplease", SearchCategory::Anime));
+        assert!(provider_supports_category("fitgirl", SearchCategory::Games));
+        assert!(provider_supports_category("knaben", SearchCategory::Software));
+    }
+
+    #[test]
+    fn test_parse_knaben_json_extracts_live_seeders_tracker_and_virus_flag() {
+        let raw = r#"{
+            "hits": [
+                {
+                    "title": "Ubuntu.26.04.2160p.HDR.HEVC-SLIP",
+                    "hash": "DAFC8C076CA2F3ED376EEAE7C76A0D6BE2415C45",
+                    "magnetUrl": "magnet:?xt=urn:btih:DAFC8C076CA2F3ED376EEAE7C76A0D6BE2415C45&dn=Ubuntu",
+                    "bytes": 6517612871,
+                    "seeders": 108,
+                    "liveSeeders": 145,
+                    "peers": 58,
+                    "livePeers": 20,
+                    "category": "PC / Unix",
+                    "tracker": "1337x",
+                    "date": "2026-04-25T15:35:00+00:00",
+                    "details": "https://knaben.xyz/1337x/1",
+                    "virusDetection": 0.12
+                },
+                {
+                    "title": "Fake.Movie.2026.1080p.mkv.exe",
+                    "hash": "1111222233334444555566667777888899990000",
+                    "bytes": 1400000,
+                    "seeders": 999,
+                    "peers": 10,
+                    "tracker": "TPB",
+                    "virusDetection": 0.89
+                }
+            ]
+        }"#;
+        let items = parse_knaben_json(raw).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0].info_hash.as_deref(),
+            Some("dafc8c076ca2f3ed376eeae7c76a0d6be2415c45")
+        );
+        assert_eq!(items[0].seeders, 145);
+        assert_eq!(items[0].leechers, 20);
+        assert_eq!(items[0].indexer_name, "Knaben • 1337x");
+        assert!(!items[0].suspicious);
+        assert!(items[0].quality_tags.contains(&"4K".to_string()));
+        assert!(items[0].quality_tags.contains(&"HDR".to_string()));
+        assert!(items[0].quality_tags.contains(&"x265".to_string()));
+
+        assert!(items[1].suspicious);
+        assert_eq!(items[1].health_score, 0);
+    }
+
+    #[test]
+    fn test_parse_bitsearch_torrents_csv_apibay_nyaa_and_archive_org() {
+        let bitsearch_raw = r#"{
+            "success": true,
+            "results": [{
+                "id": "abc123",
+                "infohash": "2E5D3184BCAB91FEED65ADCC97C7C19B8C46DF51",
+                "title": "Big Buck Bunny 1080p x265",
+                "size": 2147483648,
+                "category": 1,
+                "seeders": 320,
+                "leechers": 19,
+                "verified": true,
+                "updatedAt": "2026-07-22T20:45:12.821Z"
+            }]
+        }"#;
+        let bs = parse_bitsearch_json(bitsearch_raw).unwrap();
+        assert_eq!(bs.len(), 1);
+        assert!(bs[0].verified);
+        assert_eq!(bs[0].seeders, 320);
+
+        let tcsv_raw = r#"{
+            "torrents": [{
+                "infohash": "2e5d3184bcab91feed65adcc97c7c19b8c46df51",
+                "name": "Big Buck Bunny 1080p x265",
+                "size_bytes": 2147483648,
+                "created_unix": 1784214068,
+                "seeders": 410,
+                "leechers": 25
+            }]
+        }"#;
+        let tc = parse_torrents_csv_json(tcsv_raw).unwrap();
+        assert_eq!(tc.len(), 1);
+        assert_eq!(tc[0].seeders, 410);
+        assert_eq!(tc[0].created_unix, Some(1784214068));
+
+        let apibay_empty = r#"[{"id":"0","name":"No results returned","info_hash":"0000000000000000000000000000000000000000","leechers":"0","seeders":"0","size":"0"}]"#;
+        assert!(parse_apibay_json(apibay_empty).unwrap().is_empty());
+
+        let apibay_hit = r#"[{"id":"59191690","name":"Debian 13 ARM64 DVD","info_hash":"2C6B6858D61DA9543D4231A71DB4B1C9264B0685","leechers":"11","seeders":"94","size":"3654957056","status":"vip","category":"303","added":"1752877231"}]"#;
+        let ab = parse_apibay_json(apibay_hit).unwrap();
+        assert_eq!(ab.len(), 1);
+        assert!(ab[0].verified);
+        assert_eq!(ab[0].seeders, 94);
+        assert!(ab[0].quality_tags.contains(&"ARM64".to_string()));
+
+        let nyaa_xml = r#"<rss xmlns:nyaa="https://nyaa.si/xmlns/nyaa" version="2.0"><channel><item>
+            <title>[SubsPlease] Frieren - 01 (1080p) [ABCD].mkv</title>
+            <link>https://nyaa.si/download/12345.torrent</link>
+            <guid>https://nyaa.si/view/12345</guid>
+            <pubDate>Tue, 03 Nov 2026 07:03:00 -0000</pubDate>
+            <nyaa:seeders>512</nyaa:seeders>
+            <nyaa:leechers>44</nyaa:leechers>
+            <nyaa:infoHash>45008e48c8800b7d7643337b2e70a634e4c69f6a</nyaa:infoHash>
+            <nyaa:category>Anime - English-translated</nyaa:category>
+            <nyaa:size>1.5 GiB</nyaa:size>
+            <nyaa:trusted>Yes</nyaa:trusted>
+        </item></channel></rss>"#;
+        let ny = parse_nyaa_rss(nyaa_xml).unwrap();
+        assert_eq!(ny.len(), 1);
+        assert_eq!(ny[0].seeders, 512);
+        assert!(ny[0].verified);
+        assert_eq!(ny[0].size_bytes, 1_610_612_736);
+
+        let archive_raw = r#"{"response":{"docs":[{"identifier":"bbb_4k","title":"Big Buck Bunny Open Movie FLAC","btih":"0089b636b15775b06ab20b62fc949fc9772357a0","item_size":912345678,"mediatype":"movies"}]}}"#;
+        let ar = parse_archive_org_json(archive_raw).unwrap();
+        assert_eq!(ar.len(), 1);
+        assert!(ar[0].verified);
+        assert_eq!(ar[0].size_bytes, 912_345_678);
+    }
+
+    #[test]
+    fn test_parse_new_providers_subsplease_tokyotosho_dmhy_acgrip_mikan_fitgirl() {
+        // SubsPlease
+        assert!(parse_subsplease_json("[]").unwrap().is_empty());
+        let sp_raw = r#"{
+            "Sousou no Frieren S2 - 01": {
+                "release_date": "Fri, 29 May 2026 17:05:35 +0000",
+                "show": "Sousou no Frieren S2",
+                "episode": "01",
+                "downloads": [{
+                    "res": "1080",
+                    "magnet": "magnet:?xt=urn:btih:VLJ3XGIWPFSZPFC3WRVIL2UCEQFHAW2B&dn=%5BSubsPlease%5D%20Frieren%20-%2001%20(1080p)&xl=1450000000"
+                }]
+            }
+        }"#;
+        let sp = parse_subsplease_json(sp_raw).unwrap();
+        assert_eq!(sp.len(), 1);
+        assert!(sp[0].verified);
+        assert_eq!(sp[0].size_bytes, 1_450_000_000);
+        assert_eq!(sp[0].info_hash.as_deref().map(str::len), Some(40));
+        assert!(sp[0].created_unix.is_some());
+
+        // Tokyo Toshokan (skips Hentai, keeps Anime, extracts Size + Authorized + magnet)
+        let tt_xml = r#"<rss version="2.0"><channel>
+            <item>
+                <category>Hentai (Manga)</category>
+                <title>Skip Adult</title>
+                <link>https://example.com/1.torrent</link>
+                <description><![CDATA[<a href="magnet:?xt=urn:btih:BRFT6NXMLBWT5XQJ2BSUR35F6LNQX7FR">M</a>]]></description>
+            </item>
+            <item>
+                <category>Anime</category>
+                <title>Frieren Ep 01</title>
+                <link><![CDATA[https://example.com/2.torrent]]></link>
+                <description><![CDATA[<a href="magnet:?xt=urn:btih:BRFT6NXMLBWT5XQJ2BSUR35F6LNQX7FR">Magnet</a><br />Size: 1.25GB<br />Authorized: Yes<br />]]></description>
+                <guid>https://www.tokyotosho.info/details.php?id=99</guid>
+                <pubDate>Thu, 10 Dec 2026 00:06:24 GMT</pubDate>
+            </item>
+        </channel></rss>"#;
+        let tt = parse_tokyotosho_rss(tt_xml).unwrap();
+        assert_eq!(tt.len(), 1);
+        assert_eq!(tt[0].title, "Frieren Ep 01");
+        assert!(tt[0].verified);
+        assert_eq!(tt[0].size_bytes, 1_342_177_280);
+
+        // DMHY + Mikan share the exact same infohash (DMHY uses base32, Mikan uses hex filename!)
+        let dmhy_xml = r#"<rss version="2.0"><channel><item>
+            <title><![CDATA[[Sub] Frieren 29-38]]></title>
+            <link>http://share.dmhy.org/topics/view/1.html</link>
+            <pubDate>Sat, 17 Oct 2026 23:42:42 +0800</pubDate>
+            <enclosure url="magnet:?xt=urn:btih:RZHII4NSE3RRD233HN3UO3XMPA2AKLN5&amp;dn=Frieren" type="application/x-bittorrent" />
+        </item></channel></rss>"#;
+        let dmhy = parse_dmhy_rss(dmhy_xml).unwrap();
+        assert_eq!(dmhy.len(), 1);
+        assert_eq!(
+            dmhy[0].info_hash.as_deref(),
+            Some("8e4e8471b226e311eb7b3b77476eec7834052dbd")
+        );
+
+        let mikan_xml = r#"<rss version="2.0"><channel><item>
+            <link>https://mikanani.me/Home/Episode/8e4e8471b226e311eb7b3b77476eec7834052dbd</link>
+            <title>[Sub] Frieren 29-38</title>
+            <torrent xmlns="https://mikanani.me/0.1/"><contentLength>8160437760</contentLength><pubDate>2026-10-17T23:42:00</pubDate></torrent>
+            <enclosure type="application/x-bittorrent" length="8160437760" url="https://mikanani.me/Download/20261017/8e4e8471b226e311eb7b3b77476eec7834052dbd.torrent" />
+        </item></channel></rss>"#;
+        let mikan = parse_mikan_rss(mikan_xml).unwrap();
+        assert_eq!(mikan.len(), 1);
+        assert_eq!(mikan[0].size_bytes, 8_160_437_760);
+        assert!(mikan[0].created_unix.is_some());
+
+        // Cross-engine deduplication merges DMHY + Mikan into 1 verified entry with both sources + size!
+        let mut combined = Vec::new();
+        combined.extend(dmhy);
+        combined.extend(mikan);
+        let merged = deduplicate_and_rank_results(combined, "relevance", 0);
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].verified);
+        assert_eq!(merged[0].sources.len(), 2);
+        assert_eq!(merged[0].size_bytes, 8_160_437_760);
+
+        // ACG.RIP
+        let acg_xml = r#"<rss version="2.0" xmlns:torrent="http://xmlns.ezrss.it/0.1/"><channel><item>
+            <title>[Sub] Frieren 1080p</title>
+            <link>https://acg.rip/t/365461</link>
+            <pubDate>Sat, 17 Oct 2026 08:42:45 -0700</pubDate>
+            <enclosure url="https://acg.rip/t/365461.torrent" type="application/x-bittorrent"/>
+            <torrent:contentLength>8198506496</torrent:contentLength>
+        </item></channel></rss>"#;
+        let acg = parse_acg_rip_rss(acg_xml).unwrap();
+        assert_eq!(acg.len(), 1);
+        assert_eq!(acg[0].size_bytes, 8_198_506_496);
+        assert_eq!(acg[0].download_url, "https://acg.rip/t/365461.torrent");
+
+        // FitGirl Repacks (skips Updates Digest, parses Repack Size + magnet)
+        let fg_xml = r#"<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel>
+            <item><title>Updates Digest for November 29, 2026</title><link>https://fitgirl-repacks.site/u/</link><content:encoded><![CDATA[No game magnet]]></content:encoded></item>
+            <item>
+                <title>REKA: Deluxe Edition &#8211; v1.0.21</title>
+                <link>https://fitgirl-repacks.site/reka/</link>
+                <pubDate>Mon, 30 Nov 2026 02:31:09 +0000</pubDate>
+                <content:encoded><![CDATA[Repack Size: <strong>1.2 GB</strong><a href="magnet:?xt=urn:btih:30AFD46AE9632EE649967E9694205AAD38031E21">Magnet</a>]]></content:encoded>
+            </item>
+        </channel></rss>"#;
+        let fg = parse_fitgirl_rss(fg_xml).unwrap();
+        assert_eq!(fg.len(), 1);
+        assert!(fg[0].verified);
+        assert_eq!(fg[0].size_bytes, 1_288_490_188);
+        assert_eq!(
+            fg[0].info_hash.as_deref(),
+            Some("30afd46ae9632ee649967e9694205aad38031e21")
+        );
+    }
+
+    #[test]
+    fn test_deduplicate_and_rank_merges_same_btih_and_boosts_trackers() {
+        let a = parse_bitsearch_json(r#"{"results":[{"infohash":"2E5D3184BCAB91FEED65ADCC97C7C19B8C46DF51","title":"Big Buck Bunny 1080p x265","size":2147483648,"seeders":320,"leechers":19,"verified":false}]}"#).unwrap();
+        let b = parse_torrents_csv_json(r#"{"torrents":[{"infohash":"2e5d3184bcab91feed65adcc97c7c19b8c46df51","name":"Big Buck Bunny 1080p x265","size_bytes":2147483648,"created_unix":1784214068,"seeders":410,"leechers":25}]}"#).unwrap();
+
+        let mut combined = Vec::new();
+        combined.extend(a);
+        combined.extend(b);
+
+        let deduped = deduplicate_and_rank_results(combined, "seeders", 0);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].seeders, 410);
+        assert_eq!(deduped[0].sources.len(), 2);
+        assert!(
+            deduped[0].verified,
+            "Corroboration across >=2 independent engines marks verified"
+        );
+        assert!(deduped[0]
+            .download_url
+            .contains("tr=udp%3A%2F%2Ftracker.opentrackr.org"));
+        assert!(deduped[0].health_score >= 70);
+    }
+
+    #[tokio::test]
+    #[ignore = "live network smoke verification across all 12 public providers"]
+    async fn test_live_twelve_engine_fanout_smoke() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        for (q, cat) in [
+            ("ubuntu", SearchCategory::All),
+            ("frieren", SearchCategory::Anime),
+            ("witcher", SearchCategory::Games),
+        ] {
+            let resp = search_all_sources(
+                &default_builtin_providers(),
+                &[],
+                &[],
+                &SearchQueryRequest {
+                    query: q.to_string(),
+                    category: cat,
+                    sort_by: Some("relevance".to_string()),
+                    min_seeders: Some(0),
+                    limit_per_provider: Some(30),
+                    deep: false,
+                },
+                None,
+                None,
+            )
+            .await;
+
+            println!("=== Query '{q}' ({cat:?}) ===");
+            for st in &resp.provider_stats {
+                println!(
+                    "Provider {:<18} ok={:<5} hits={:<3} elapsed={}ms err={:?}",
+                    st.provider_name, st.ok, st.result_count, st.elapsed_ms, st.error
+                );
+            }
+            println!(
+                "Total raw={} -> deduplicated={} in {}ms",
+                resp.total_raw_hits,
+                resp.items.len(),
+                resp.elapsed_ms
+            );
+            assert!(
+                !resp.items.is_empty(),
+                "Expected live results from 12-engine fanout for '{q}'"
+            );
+        }
+    }
+}
