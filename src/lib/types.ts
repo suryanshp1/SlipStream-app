@@ -54,6 +54,7 @@ export interface TelemetrySnapshot {
   total_torrents: number;
   active_downloads: number;
   seeding_count: number;
+  completed_count: number;
   paused_count: number;
   global_download_bps: number;
   global_upload_bps: number;
@@ -323,3 +324,13 @@ export interface NetworkTransparencyReport {
   ad_networks_or_paywalls: string[];
   outbound_non_bittorrent_summary: string[];
 }
+
+export type NavView =
+  | 'all'
+  | 'downloading'
+  | 'seeding'
+  | 'completed'
+  | 'paused'
+  | 'search'
+  | 'vpn'
+  | 'settings';

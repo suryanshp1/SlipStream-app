@@ -158,7 +158,7 @@
 </script>
 
 <section class="search-cockpit">
-  <div class="search-deck">
+  <div class="search-deck" data-tour="search-deck">
     <div class="deck-top">
       <div>
         <h2 class="deck-title">Search & Instant Grab</h2>

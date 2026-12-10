@@ -29,6 +29,12 @@
   import SettingsView from './components/SettingsView.svelte';
   import IntakeModal from './components/IntakeModal.svelte';
   import CommandPalette from './components/CommandPalette.svelte';
+  import OnboardingTour from './components/OnboardingTour.svelte';
+  import {
+    ONBOARDING_STEPS,
+    hasCompletedOnboarding,
+    markOnboardingCompleted,
+  } from './lib/tour';
   import {
     fallbackSearchSource,
     matchesSearchRefineDsl,
@@ -64,6 +70,7 @@
     total_torrents: 0,
     active_downloads: 0,
     seeding_count: 0,
+    completed_count: 0,
     paused_count: 0,
     global_download_bps: 0,
     global_upload_bps: 0,
@@ -114,6 +121,32 @@
   // ── ⌘K Command Palette ─────────────────────────────────────────────────────
   let paletteOpen = $state(false);
   let paletteQuery = $state('');
+
+  // ── Guided Onboarding Tour ─────────────────────────────────────────────────
+  let tourOpen = $state(false);
+  let tourStepIndex = $state(0);
+  let tourPreviousView = $state<NavView>('all');
+
+  function startTour() {
+    paletteOpen = false;
+    intakeOpen = false;
+    tourPreviousView = activeView;
+    tourStepIndex = 0;
+    activeView = ONBOARDING_STEPS[0].view;
+    tourOpen = true;
+  }
+
+  function goToTourStep(index: number) {
+    const clamped = Math.max(0, Math.min(ONBOARDING_STEPS.length - 1, index));
+    tourStepIndex = clamped;
+    activeView = ONBOARDING_STEPS[clamped].view;
+  }
+
+  function closeTour() {
+    markOnboardingCompleted();
+    tourOpen = false;
+    activeView = tourPreviousView;
+  }
 
   // ── Multi-Engine Search State ──────────────────────────────────────────────
   const RECENT_SEARCHES_KEY = 'slipstream.recent_searches.v1';
@@ -184,7 +217,8 @@
     return telemetry.torrents.filter((t) => {
       if (activeView === 'downloading' && t.state !== 'downloading' && t.state !== 'checking') return false;
       if (activeView === 'seeding' && t.state !== 'seeding') return false;
-      if (activeView === 'paused' && t.state !== 'paused') return false;
+      if (activeView === 'completed' && !(t.state === 'paused' && t.finished)) return false;
+      if (activeView === 'paused' && !(t.state === 'paused' && !t.finished)) return false;
       if (q && !t.name.toLowerCase().includes(q) && !t.info_hash.includes(q)) return false;
       return true;
     });
@@ -331,13 +365,23 @@
       // Ignore localStorage unavailability
     }
 
+    let tourAutoTimer: ReturnType<typeof setTimeout> | undefined;
+    if (!hasCompletedOnboarding()) {
+      tourAutoTimer = setTimeout(() => {
+        if (!intakeOpen && !paletteOpen && !tourOpen) {
+          startTour();
+        }
+      }, 240);
+    }
+
     const inspectorTimer = setInterval(() => {
-      if (inspectorOpen && selectedHash && ['all', 'downloading', 'seeding', 'paused'].includes(activeView)) {
+      if (inspectorOpen && selectedHash && ['all', 'downloading', 'seeding', 'completed', 'paused'].includes(activeView)) {
         refreshInspector();
       }
     }, 1500);
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (tourOpen) return;
       const targetTag = (e.target as HTMLElement)?.tagName;
       const inInput = targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT';
 
@@ -369,6 +413,7 @@
 
     window.addEventListener('keydown', onKeyDown);
     return () => {
+      if (tourAutoTimer !== undefined) clearTimeout(tourAutoTimer);
       clearInterval(inspectorTimer);
       window.removeEventListener('keydown', onKeyDown);
       unlistenOpenIntake?.();
@@ -376,6 +421,7 @@
   });
 
   function openIntakeModal(prefillUrl = '') {
+    if (tourOpen) closeTour();
     intakeInput = prefillUrl;
     intakeTorrentB64 = null;
     intakeTorrentFilename = null;
@@ -820,6 +866,11 @@
           activeView = 'settings';
         },
       },
+      {
+        label: 'Start Guided Onboarding Tour',
+        hint: 'Tour',
+        run: () => startTour(),
+      },
     ];
     if (selectedTorrent) {
       cmds.unshift({
@@ -886,6 +937,7 @@
         inspectorOpen = !inspectorOpen;
         if (inspectorOpen) refreshInspector();
       }}
+      onStartTour={startTour}
     />
 
     {#if telemetry.dns_warning}
@@ -901,7 +953,7 @@
       </div>
     {/if}
 
-    {#if ['all', 'downloading', 'seeding', 'paused'].includes(activeView)}
+    {#if ['all', 'downloading', 'seeding', 'completed', 'paused'].includes(activeView)}
       <div class="content-split">
         <TransferQueue
           torrents={filteredTorrents}
@@ -923,6 +975,7 @@
           onOpenSearch={() => focusSearchCockpit()}
           onOpenIntake={() => openIntakeModal()}
           onOpenVpn={() => handleSelectView('vpn')}
+          onStartTour={startTour}
         />
 
         {#if inspectorOpen && selectedTorrent}
@@ -999,6 +1052,7 @@
         {telemetry}
         {transparency}
         onSave={persistSettings}
+        onStartTour={startTour}
       />
     {/if}
   </main>
@@ -1026,6 +1080,16 @@
       bind:paletteQuery
       commands={paletteCommands}
       onClose={() => (paletteOpen = false)}
+    />
+  {/if}
+
+  {#if tourOpen}
+    <OnboardingTour
+      steps={ONBOARDING_STEPS}
+      currentStepIndex={tourStepIndex}
+      onGoToStep={goToTourStep}
+      onFinish={closeTour}
+      onSkip={closeTour}
     />
   {/if}
 

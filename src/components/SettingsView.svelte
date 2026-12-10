@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Plus, Save, Trash2 } from 'lucide-svelte';
+  import { HelpCircle, Plus, Save, Trash2 } from 'lucide-svelte';
   import type { AppSettings, NetworkTransparencyReport, TelemetrySnapshot } from '../lib/types';
 
   interface Props {
@@ -7,6 +7,7 @@
     telemetry: TelemetrySnapshot;
     transparency: NetworkTransparencyReport | null;
     onSave: () => void;
+    onStartTour: () => void;
   }
 
   let {
@@ -14,6 +15,7 @@
     telemetry,
     transparency,
     onSave,
+    onStartTour,
   }: Props = $props();
 
   let newIndexerName = $state('');
@@ -31,10 +33,16 @@
       <h2>Preferences</h2>
       <p class="muted-note">BitTorrent engine, macOS power &amp; thermal guards, *arr API, indexers, and RSS automation.</p>
     </div>
-    <button class="btn btn-primary" onclick={onSave}>
-      <Save size={13} strokeWidth={2.1} />
-      <span>Save Preferences</span>
-    </button>
+    <div class="header-actions">
+      <button type="button" class="btn" onclick={onStartTour}>
+        <HelpCircle size={13} strokeWidth={2} />
+        <span>Replay Tour</span>
+      </button>
+      <button class="btn btn-primary" onclick={onSave}>
+        <Save size={13} strokeWidth={2.1} />
+        <span>Save Preferences</span>
+      </button>
+    </div>
   </div>
 
   <div class="card-grid">
@@ -307,6 +315,13 @@
     font-weight: 680;
     letter-spacing: -0.02em;
     margin-bottom: 4px;
+  }
+
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
   }
 
   .muted-note {

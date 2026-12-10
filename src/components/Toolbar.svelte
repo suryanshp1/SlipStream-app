@@ -8,6 +8,7 @@
     X,
     Command,
     PanelBottom,
+    HelpCircle,
   } from 'lucide-svelte';
   import type { TelemetrySnapshot } from '../lib/types';
 
@@ -22,6 +23,7 @@
     onOpenVpn: () => void;
     onOpenPalette: () => void;
     onToggleInspector: () => void;
+    onStartTour: () => void;
   }
 
   let {
@@ -35,12 +37,13 @@
     onOpenVpn,
     onOpenPalette,
     onToggleInspector,
+    onStartTour,
   }: Props = $props();
 </script>
 
 <header class="toolbar" data-tauri-drag-region>
   <div class="toolbar-left" data-tauri-drag-region>
-    <button class="btn btn-primary" onclick={onOpenIntake} title="Add Magnet or .torrent (⌘N)">
+    <button class="btn btn-primary" data-tour="add-magnet" onclick={onOpenIntake} title="Add Magnet or .torrent (⌘N)">
       <Plus size={14} strokeWidth={2.3} />
       <span>Add Magnet</span>
     </button>
@@ -111,18 +114,23 @@
       {/if}
     </div>
 
-    <button class="btn btn-icon" title="Command Palette (⌘K)" onclick={onOpenPalette}>
+    <button class="btn btn-icon" data-tour="command-palette" title="Command Palette (⌘K)" onclick={onOpenPalette}>
       <Command size={14} strokeWidth={1.9} />
     </button>
 
     <button
       class="btn"
       class:inspector-active={inspectorOpen}
+      data-tour="inspector-toggle"
       title="Toggle Inspector Drawer (⌘I)"
       onclick={onToggleInspector}
     >
       <PanelBottom size={14} strokeWidth={1.9} />
       <span>Inspector</span>
+    </button>
+
+    <button class="btn btn-icon btn-ghost" title="Guided Onboarding Tour" aria-label="Start Guided Tour" onclick={onStartTour}>
+      <HelpCircle size={15} strokeWidth={1.9} />
     </button>
   </div>
 </header>

@@ -37,7 +37,7 @@
   </div>
 
   <div class="card-grid">
-    <div class="settings-card">
+    <div class="settings-card" data-tour="vpn-policy">
       <h3>Interface Lock Policy</h3>
       <div class="mode-buttons">
         <button

@@ -145,6 +145,8 @@ pub struct TelemetrySnapshot {
     pub total_torrents: usize,
     pub active_downloads: usize,
     pub seeding_count: usize,
+    #[serde(default)]
+    pub completed_count: usize,
     pub paused_count: usize,
     pub global_download_bps: u64,
     pub global_upload_bps: u64,
@@ -1055,21 +1057,14 @@ impl SlipstreamDaemon {
     ) -> TelemetrySnapshot {
         let all = self.engine.list_torrents().await;
         let total_torrents = all.len();
-        let mut active_downloads = 0usize;
-        let mut seeding_count = 0usize;
-        let mut paused_count = 0usize;
+        let (active_downloads, seeding_count, completed_count, paused_count) =
+            count_transfer_buckets(&all);
         let mut global_download_bps = 0u64;
         let mut global_upload_bps = 0u64;
 
         for t in &all {
             global_download_bps += t.download_speed_bps;
             global_upload_bps += t.upload_speed_bps;
-            match t.state.as_str() {
-                "downloading" | "checking" => active_downloads += 1,
-                "seeding" => seeding_count += 1,
-                "paused" => paused_count += 1,
-                _ => {}
-            }
         }
 
         let (viewport_start, sliced) = if let Some((start, end)) = viewport_range {
@@ -1089,6 +1084,7 @@ impl SlipstreamDaemon {
             total_torrents,
             active_downloads,
             seeding_count,
+            completed_count,
             paused_count,
             global_download_bps,
             global_upload_bps,
@@ -1142,6 +1138,25 @@ impl SlipstreamDaemon {
             }
         }
     }
+}
+
+pub(crate) fn count_transfer_buckets(torrents: &[TorrentSummary]) -> (usize, usize, usize, usize) {
+    let mut active_downloads = 0usize;
+    let mut seeding_count = 0usize;
+    let mut completed_count = 0usize;
+    let mut paused_count = 0usize;
+
+    for t in torrents {
+        match t.state.as_str() {
+            "downloading" | "checking" => active_downloads += 1,
+            "seeding" => seeding_count += 1,
+            "paused" if t.finished => completed_count += 1,
+            "paused" => paused_count += 1,
+            _ => {}
+        }
+    }
+
+    (active_downloads, seeding_count, completed_count, paused_count)
 }
 
 pub(crate) fn should_auto_pause_seeding(
@@ -1382,5 +1397,43 @@ mod tests {
         assert!(err.to_string().contains("Kill-Switch"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_count_transfer_buckets_separates_completed_from_paused() {
+        let make = |state: &str, finished: bool| TorrentSummary {
+            id: 1,
+            info_hash: "0".repeat(40),
+            name: "test".to_string(),
+            state: state.to_string(),
+            is_private: false,
+            is_sequential: false,
+            progress_bytes: if finished { 100 } else { 50 },
+            total_bytes: 100,
+            uploaded_bytes: 0,
+            progress_pct: if finished { 100.0 } else { 50.0 },
+            ratio: 0.0,
+            download_speed_bps: 0,
+            upload_speed_bps: 0,
+            eta_secs: None,
+            peers_live: 0,
+            peers_connecting: 0,
+            peers_seen: 0,
+            output_folder: "/tmp".to_string(),
+            finished,
+            error: None,
+            category: None,
+            watch_and_purge: false,
+            added_at_unix: 0,
+        };
+
+        let items = vec![
+            make("downloading", false),
+            make("checking", false),
+            make("seeding", true),
+            make("paused", true),  // completed transfer -> must NOT count as paused
+            make("paused", false), // unfinished paused transfer
+        ];
+        assert_eq!(count_transfer_buckets(&items), (2, 1, 1, 1));
     }
 }

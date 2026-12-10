@@ -8,6 +8,7 @@
     Plus,
     Shield,
     ArrowDownToLine,
+    HelpCircle,
   } from 'lucide-svelte';
   import type { TorrentSummary } from '../lib/types';
   import { formatBytes, formatEta, formatSpeed } from '../lib/format';
@@ -29,6 +30,7 @@
     onOpenSearch: () => void;
     onOpenIntake: () => void;
     onOpenVpn: () => void;
+    onStartTour: () => void;
   }
 
   let {
@@ -48,6 +50,7 @@
     onOpenSearch,
     onOpenIntake,
     onOpenVpn,
+    onStartTour,
   }: Props = $props();
 
   const ROW_HEIGHT = 58;
@@ -134,6 +137,10 @@
         <button class="btn" onclick={onOpenVpn}>
           <Shield size={14} strokeWidth={1.9} />
           <span>VPN Sentinel</span>
+        </button>
+        <button class="btn btn-ghost" onclick={onStartTour}>
+          <HelpCircle size={14} strokeWidth={1.9} />
+          <span>Guided Tour</span>
         </button>
       </div>
     </div>

@@ -3,6 +3,7 @@
     Layers,
     ArrowDownToLine,
     ArrowUpFromLine,
+    CheckCircle2,
     PauseCircle,
     Search,
     Shield,
@@ -15,11 +16,11 @@
     Zap,
     Moon,
   } from 'lucide-svelte';
-  import type { TelemetrySnapshot } from '../lib/types';
+  import type { NavView, TelemetrySnapshot } from '../lib/types';
   import { formatBytes, formatSpeed, sparklineAreaPath, sparklinePath } from '../lib/format';
   import appIcon from '../../src-tauri/icons/128x128@2x.png';
 
-  export type NavView = 'all' | 'downloading' | 'seeding' | 'paused' | 'search' | 'vpn' | 'settings';
+  export type { NavView };
 
   interface Props {
     activeView: NavView;
@@ -65,6 +66,13 @@
           <span>Seeding</span>
         </span>
         <span class="nav-count mono">{telemetry.seeding_count}</span>
+      </button>
+      <button class="nav-item" class:active={activeView === 'completed'} onclick={() => onSelectView('completed')}>
+        <span class="nav-label">
+          <CheckCircle2 size={15} strokeWidth={1.9} />
+          <span>Completed</span>
+        </span>
+        <span class="nav-count mono">{telemetry.completed_count ?? 0}</span>
       </button>
       <button class="nav-item" class:active={activeView === 'paused'} onclick={() => onSelectView('paused')}>
         <span class="nav-label">
@@ -115,7 +123,7 @@
     </div>
   </nav>
 
-  <div class="sidebar-telemetry">
+  <div class="sidebar-telemetry" data-tour="sidebar-telemetry">
     <div class="telem-block">
       <div class="telem-row">
         <span class="telem-label">
