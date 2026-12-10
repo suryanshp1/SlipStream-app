@@ -28,7 +28,12 @@
     TelemetrySnapshot,
     TorrentSummary,
   } from '../lib/types';
-  import { formatBytes, formatRelativeAge, formatSpeed } from '../lib/format';
+  import {
+    formatBytes,
+    formatRelativeAge,
+    formatSpeed,
+    preferredSearchSource,
+  } from '../lib/format';
 
   const SEARCH_CATEGORIES: { id: SearchCategory; label: string }[] = [
     { id: 'all', label: 'All' },
@@ -447,7 +452,7 @@
             {:else if item.suspicious}
               <button
                 class="btn btn-danger btn-sm"
-                onclick={() => onOpenIntake(item.magnet_url ?? item.download_url)}
+                onclick={() => onOpenIntake(preferredSearchSource(item))}
               >
                 <ShieldAlert size={13} />
                 <span>Inspect Payload</span>
@@ -474,7 +479,7 @@
               <button
                 class="btn btn-icon btn-sm btn-ghost"
                 title="Preview file tree & Malware Shield before downloading"
-                onclick={() => onOpenIntake(item.magnet_url ?? item.download_url)}
+                onclick={() => onOpenIntake(preferredSearchSource(item))}
               >
                 <Eye size={13} />
               </button>

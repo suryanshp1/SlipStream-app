@@ -27,6 +27,30 @@
   import SettingsView from './components/SettingsView.svelte';
   import IntakeModal from './components/IntakeModal.svelte';
   import CommandPalette from './components/CommandPalette.svelte';
+  import { fallbackSearchSource, preferredSearchSource } from './lib/format';
+
+  const TORRENT_OP_TIMEOUT_MS = 35_000;
+
+  async function invokeWithTimeout<T>(
+    cmd: string,
+    args: Record<string, unknown>,
+    timeoutMs = TORRENT_OP_TIMEOUT_MS,
+  ): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        invoke<T>(cmd, args),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s waiting for metadata/peers`)),
+            timeoutMs,
+          );
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
 
   // ── Live 4 Hz Telemetry State (`tauri::ipc::Channel`) ──────────────────────
   let telemetry = $state<TelemetrySnapshot>({
@@ -322,7 +346,7 @@
     if (!intakeTorrentB64 && !intakeInput.trim()) return;
     intakeLoading = true;
     try {
-      const preview = await invoke<IntakePreview>('preview_intake', {
+      const preview = await invokeWithTimeout<IntakePreview>('preview_intake', {
         req: {
           source_url_or_magnet: intakeTorrentB64 ? null : intakeInput.trim(),
           torrent_bytes_b64: intakeTorrentB64,
@@ -346,7 +370,7 @@
   async function submitIntake(streamImmediately: boolean) {
     intakeLoading = true;
     try {
-      const summary = await invoke<TorrentSummary>('add_torrent', {
+      const summary = await invokeWithTimeout<TorrentSummary>('add_torrent', {
         req: {
           source_url_or_magnet: intakeTorrentB64 ? null : intakeInput.trim(),
           torrent_bytes_b64: intakeTorrentB64,
@@ -493,8 +517,9 @@
   }
 
   async function quickGrabResult(item: SearchResultItem, streamImmediately = false) {
+    const primarySource = preferredSearchSource(item);
     if (item.suspicious) {
-      openIntakeModal(item.magnet_url ?? item.download_url);
+      openIntakeModal(primarySource);
       return;
     }
     const key = resultKey(item);
@@ -510,10 +535,10 @@
     }
 
     grabbingKeys = { ...grabbingKeys, [key]: true };
-    try {
-      const summary = await invoke<TorrentSummary>('add_torrent', {
+    const addFromSource = (source: string) =>
+      invokeWithTimeout<TorrentSummary>('add_torrent', {
         req: {
-          source_url_or_magnet: item.magnet_url ?? item.download_url,
+          source_url_or_magnet: source,
           torrent_bytes_b64: null,
           save_path: settings?.download_dir ?? null,
           selected_files: null,
@@ -523,6 +548,15 @@
           watch_and_purge: false,
         },
       });
+    try {
+      let summary: TorrentSummary;
+      try {
+        summary = await addFromSource(primarySource);
+      } catch (primaryErr) {
+        const fallbackSource = fallbackSearchSource(item, primarySource);
+        if (!fallbackSource) throw primaryErr;
+        summary = await addFromSource(fallbackSource);
+      }
       selectedHash = summary.info_hash;
       notify(
         streamImmediately

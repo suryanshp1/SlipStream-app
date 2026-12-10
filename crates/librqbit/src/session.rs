@@ -160,21 +160,25 @@ fn is_bare_info_hash(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+const TORRENT_URL_FETCH_TIMEOUT: Duration = Duration::from_secs(25);
+const DEFAULT_MAGNET_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
+
 async fn torrent_from_url(
     reqwest_client: &reqwest::Client,
     url: &str,
 ) -> anyhow::Result<ParsedTorrentFile> {
     let response = reqwest_client
         .get(url)
+        .timeout(TORRENT_URL_FETCH_TIMEOUT)
         .send()
         .await
         .context("error downloading torrent metadata")?;
     if !response.status().is_success() {
         bail!("GET {} returned {}", url, response.status())
     }
-    let b = response
-        .bytes()
+    let b = tokio::time::timeout(TORRENT_URL_FETCH_TIMEOUT, response.bytes())
         .await
+        .with_context(|| format!("timed out reading response body from {url}"))?
         .with_context(|| format!("error reading response body from {url}"))?;
     torrent_from_bytes(b).context("error decoding torrent")
 }
@@ -302,6 +306,10 @@ pub struct AddTorrentOptions {
     /// Download pieces sequentially instead of rarest-first (Slipstream dual piece-picker).
     #[serde(default)]
     pub sequential: bool,
+
+    /// Maximum duration to wait for magnet metadata resolution before failing.
+    #[serde(default)]
+    pub resolve_magnet_timeout: Option<Duration>,
 }
 
 pub struct ListOnlyResponse {
@@ -1307,8 +1315,17 @@ impl Session {
                     let peer_rx = make_peer_rx().context(
                         "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
                     )?;
+                    let resolve_timeout = opts
+                        .resolve_magnet_timeout
+                        .unwrap_or(DEFAULT_MAGNET_RESOLVE_TIMEOUT);
                     let resolved_magnet = self
-                        .resolve_magnet(info_hash, peer_rx, &trackers, opts.peer_opts)
+                        .resolve_magnet(
+                            info_hash,
+                            peer_rx,
+                            &trackers,
+                            opts.peer_opts,
+                            resolve_timeout,
+                        )
                         .await?;
 
                     // Add back seen_peers into the peer stream, as we consumed some peers
@@ -1711,46 +1728,19 @@ impl Session {
         peer_rx: PeerStream,
         trackers: &[url::Url],
         peer_opts: Option<PeerConnectionOptions>,
+        timeout: Duration,
     ) -> anyhow::Result<ResolveMagnetResult> {
-        match read_metainfo_from_peer_receiver(
+        resolve_magnet_with_connector(
             self.peer_id,
             info_hash,
-            Default::default(),
             peer_rx,
+            trackers,
             Some(self.merge_peer_opts(peer_opts)),
             self.connector.clone(),
             self.client_name_and_version.clone(),
+            timeout,
         )
         .await
-        {
-            ReadMetainfoResult::Found {
-                info,
-                info_bytes,
-                rx,
-                seen,
-            } => {
-                trace!(?info, "received result from DHT");
-                let info = info.validate()?;
-                Ok(ResolveMagnetResult {
-                    metadata: TorrentMetadata::new(
-                        info,
-                        torrent_file_from_info_bytes(info_bytes.as_ref(), trackers)?,
-                        info_bytes.0,
-                    )?,
-                    peer_rx: rx,
-                    seen_peers: {
-                        let seen = seen.into_iter().collect_vec();
-                        for peer in &seen {
-                            trace!(?peer, "seen")
-                        }
-                        seen
-                    },
-                })
-            }
-            ReadMetainfoResult::ChannelClosed { .. } => {
-                bail!("input address stream exhausted, no way to discover torrent metainfo")
-            }
-        }
     }
 
     pub async fn create_and_serve_torrent(
@@ -1792,6 +1782,67 @@ impl Session {
             .context("error adding to session")?;
 
         Ok((torrent, handle))
+    }
+}
+
+pub(crate) async fn resolve_magnet_with_connector(
+    peer_id: Id20,
+    info_hash: Id20,
+    peer_rx: PeerStream,
+    trackers: &[url::Url],
+    peer_opts: Option<PeerConnectionOptions>,
+    connector: Arc<StreamConnector>,
+    client_name_and_version: String,
+    timeout: Duration,
+) -> anyhow::Result<ResolveMagnetResult> {
+    let metainfo = tokio::time::timeout(
+        timeout,
+        read_metainfo_from_peer_receiver(
+            peer_id,
+            info_hash,
+            Default::default(),
+            peer_rx,
+            peer_opts,
+            connector,
+            client_name_and_version,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "timed out resolving magnet metadata after {}s (no peers responded with metadata)",
+            timeout.as_secs()
+        )
+    })?;
+
+    match metainfo {
+        ReadMetainfoResult::Found {
+            info,
+            info_bytes,
+            rx,
+            seen,
+        } => {
+            trace!(?info, "received result from DHT");
+            let info = info.validate()?;
+            Ok(ResolveMagnetResult {
+                metadata: TorrentMetadata::new(
+                    info,
+                    torrent_file_from_info_bytes(info_bytes.as_ref(), trackers)?,
+                    info_bytes.0,
+                )?,
+                peer_rx: rx,
+                seen_peers: {
+                    let seen = seen.into_iter().collect_vec();
+                    for peer in &seen {
+                        trace!(?peer, "seen")
+                    }
+                    seen
+                },
+            })
+        }
+        ReadMetainfoResult::ChannelClosed { .. } => {
+            bail!("input address stream exhausted, no way to discover torrent metainfo")
+        }
     }
 }
 
@@ -1922,5 +1973,46 @@ mod tests {
         assert_eq!(parsed.info_hash, generated_parsed.info_hash);
         assert_eq!(parsed.info, generated_parsed.info);
         assert_eq!(parsed_trackers, get_trackers(&generated_parsed));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_magnet_times_out_when_peer_stream_never_closes() {
+        let connector = std::sync::Arc::new(
+            crate::stream_connect::StreamConnector::new(
+                crate::stream_connect::StreamConnectorArgs {
+                    enable_tcp: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+
+        let pending_rx: crate::type_aliases::PeerStream =
+            Box::pin(futures::stream::pending::<std::net::SocketAddr>());
+        let info_hash = librqbit_core::hash_id::Id20::new([0x11; 20]);
+        let started = std::time::Instant::now();
+        let res = super::resolve_magnet_with_connector(
+            librqbit_core::hash_id::Id20::new([0x22; 20]),
+            info_hash,
+            pending_rx,
+            &[],
+            None,
+            connector,
+            "Slipstream-Test/1.0".to_string(),
+            std::time::Duration::from_millis(120),
+        )
+        .await;
+
+        assert!(res.is_err(), "resolve_magnet must fail on timeout");
+        let msg = res.err().unwrap().to_string();
+        assert!(
+            msg.contains("timed out resolving magnet metadata"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "resolve_magnet did not honor timeout promptly"
+        );
     }
 }

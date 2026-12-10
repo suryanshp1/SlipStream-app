@@ -1315,7 +1315,10 @@ pub fn parse_archive_org_json(body: &str) -> Result<Vec<SearchResultItem>> {
             continue;
         }
         let norm_ih = normalize_btih(btih_raw, None);
-        let fallback_torrent = (!identifier.is_empty()).then(|| {
+        // Prefer Archive.org's direct `_archive.torrent` URL over a synthetic magnet: it carries
+        // full file metadata (eliminating BEP-9 magnet-resolution stalls) plus Archive.org's own
+        // `bt1/bt2.archive.org` trackers. `finalize_item` still populates `magnet_url` as fallback.
+        let torrent_url = (!identifier.is_empty()).then(|| {
             format!(
                 "https://archive.org/download/{}/{}_archive.torrent",
                 identifier, identifier
@@ -1325,14 +1328,15 @@ pub fn parse_archive_org_json(body: &str) -> Result<Vec<SearchResultItem>> {
         let magnet = norm_ih
             .as_ref()
             .map(|ih| build_boosted_magnet(ih, &title, None));
-        let Some(dl) = magnet.clone().or(fallback_torrent) else {
+        let Some(dl) = torrent_url.or_else(|| magnet.clone()) else {
             continue;
         };
 
         let size_bytes = json_val_to_u64(d.get("item_size"));
         let downloads = json_val_to_u64(d.get("downloads"));
-        // Archive.org HTTP webseeds every BitTorrent item permanently via webseed servers + peers
-        let estimated_seeders = ((downloads / 500).clamp(2, 45) as u32).max(2);
+        // Archive.org reports HTTP download counts rather than live BitTorrent peer counts;
+        // keep the estimate conservative so low-swarm items do not appear heavily seeded.
+        let estimated_seeders = (downloads / 5000).clamp(1, 5) as u32;
         let mediatype = d
             .get("mediatype")
             .and_then(|v| v.as_str())
@@ -3610,6 +3614,15 @@ search:
         assert_eq!(ar.len(), 1);
         assert!(ar[0].verified);
         assert_eq!(ar[0].size_bytes, 912_345_678);
+        assert_eq!(
+            ar[0].download_url,
+            "https://archive.org/download/bbb_4k/bbb_4k_archive.torrent"
+        );
+        assert_eq!(
+            ar[0].info_hash.as_deref(),
+            Some("0089b636b15775b06ab20b62fc949fc9772357a0")
+        );
+        assert!(ar[0].magnet_url.as_deref().is_some_and(|m| m.starts_with("magnet:?")));
     }
 
     #[test]

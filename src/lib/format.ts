@@ -63,3 +63,26 @@ export function formatRelativeAge(createdUnix: number | null, fallbackDate: stri
   if (diff < 86400 * 365) return `${Math.floor(diff / (86400 * 30))}mo ago`;
   return `${Math.floor(diff / (86400 * 365))}y ago`;
 }
+
+export function preferredSearchSource(item: {
+  indexer_id: string;
+  download_url: string;
+  magnet_url: string | null;
+}): string {
+  if (
+    item.indexer_id === 'archive_org' &&
+    item.download_url &&
+    !item.download_url.startsWith('magnet:')
+  ) {
+    return item.download_url;
+  }
+  return item.magnet_url ?? item.download_url;
+}
+
+export function fallbackSearchSource(
+  item: { download_url: string; magnet_url: string | null },
+  primary: string,
+): string | null {
+  const candidate = primary === item.download_url ? item.magnet_url : item.download_url;
+  return candidate && candidate !== primary ? candidate : null;
+}
