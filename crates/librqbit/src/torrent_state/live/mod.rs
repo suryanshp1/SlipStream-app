@@ -206,6 +206,7 @@ pub struct TorrentStateLive {
     down_speed_estimator: SpeedEstimator,
     up_speed_estimator: SpeedEstimator,
     cancellation_token: CancellationToken,
+    peer_discovery_cancel: Mutex<CancellationToken>,
 
     session_stats: Arc<SessionStats>,
 
@@ -298,6 +299,7 @@ impl TorrentStateLive {
             finished_notify: Notify::new(),
             down_speed_estimator,
             up_speed_estimator,
+            peer_discovery_cancel: Mutex::new(cancellation_token.child_token()),
             cancellation_token,
             have_broadcast_tx,
             session_stats,
@@ -350,7 +352,192 @@ impl TorrentStateLive {
             format!("[{}]upload_scheduler", state.shared.id),
             state.clone().task_upload_scheduler(ratelimit_upload_rx),
         );
+
+        state.spawn(
+            debug_span!(parent: state.shared.span.clone(), "stall_watchdog"),
+            format!("[{}]stall_watchdog", state.shared.id),
+            state.clone().task_stall_watchdog(),
+        );
         Ok(state)
+    }
+
+    pub(crate) fn attach_peer_stream(
+        self: &Arc<Self>,
+        mut peer_rx: crate::type_aliases::PeerStream,
+    ) {
+        use futures::StreamExt;
+        let token = {
+            let mut guard = self.peer_discovery_cancel.lock();
+            guard.cancel();
+            let next = self.cancellation_token.child_token();
+            *guard = next.clone();
+            next
+        };
+
+        let weak = Arc::downgrade(self);
+        spawn_with_cancel::<crate::Error>(
+            debug_span!(parent: self.shared.span.clone(), "external_peer_adder"),
+            format!("[{}]external_peer_adder", self.shared.id),
+            token,
+            async move {
+                loop {
+                    match tokio::time::timeout(Duration::from_secs(5), peer_rx.next()).await {
+                        Ok(Some(peer)) => {
+                            trace!(?peer, "received peer");
+                            let Some(live) = weak.upgrade() else {
+                                return Ok(());
+                            };
+                            live.add_peer_if_not_seen(peer)?;
+                        }
+                        Ok(None) => {
+                            debug!("peer_rx closed, closing peer adder");
+                            return Ok(());
+                        }
+                        Err(_) if weak.strong_count() == 0 => {
+                            debug!("timed out waiting for peers, torrent isn't live, closing peer adder");
+                            return Ok(());
+                        }
+                        Err(_) => continue,
+                    }
+                }
+            },
+        );
+    }
+
+    fn revive_stalled_peers(&self) -> usize {
+        let mut revived = 0usize;
+        for mut entry in self.peers.states.iter_mut() {
+            if let Some(addr) = entry.value_mut().revive_dead_peer(&self.peers) {
+                if self.peer_queue_tx.send(addr).is_err() {
+                    break;
+                }
+                revived += 1;
+            }
+        }
+        revived
+    }
+
+    fn evict_stalled_peers(&self, peer_limit: usize) -> usize {
+        let stats = self.peers.stats();
+        let slots_tight = (stats.live as usize) >= peer_limit.saturating_sub(8)
+            && (stats.queued > 0 || stats.dead > 0);
+        let has_backlog = stats.queued > 0 || stats.dead > 0;
+
+        let mut to_evict = Vec::new();
+        for entry in self.peers.states.iter() {
+            let addr = *entry.key();
+            let peer = entry.value();
+            if let PeerState::Live(live) = peer.get_state() {
+                let idle = live.idle_duration();
+                let fetched = peer.stats.counters.fetched_bytes.load(Ordering::Relaxed);
+                // Case 1: Peer holds inflight requests (unchoked) but sent zero chunks for >= 20s.
+                if live.has_inflight_requests() && idle >= Duration::from_secs(20) {
+                    to_evict.push((addr, live.tx.clone(), "zombie inflight peer stalled"));
+                // Case 2: Deadweight peer with 0 bytes downloaded occupying a slot when other peers wait.
+                } else if (slots_tight || (has_backlog && idle >= Duration::from_secs(30)))
+                    && fetched == 0
+                    && !live.peer_interested
+                    && live.connected_at.elapsed() >= Duration::from_secs(30)
+                {
+                    to_evict.push((addr, live.tx.clone(), "deadweight zero-throughput peer"));
+                }
+            }
+        }
+
+        let evicted = to_evict.len();
+        for (addr, tx, reason) in to_evict {
+            debug!(?addr, reason, "evicting stalled peer to recycle slot");
+            let _ = tx.send(WriterRequest::Disconnect(Err(anyhow::anyhow!(
+                "{reason}"
+            ))));
+        }
+        evicted
+    }
+
+    async fn task_stall_watchdog(self: Arc<Self>) -> crate::Result<()> {
+        let mut interval = tokio::time::interval(Duration::from_secs(4));
+        interval.tick().await;
+
+        let mut last_fetched = self.stats.fetched_bytes.load(Ordering::Relaxed);
+        let mut last_progress_at = Instant::now();
+        let mut last_revive_at = Instant::now() - Duration::from_secs(30);
+        let mut last_discovery_refresh_at = Instant::now() - Duration::from_secs(60);
+        let peer_limit = self.shared.options.peer_limit.unwrap_or(128);
+
+        loop {
+            interval.tick().await;
+
+            if self.is_finished_and_no_active_streams() {
+                last_progress_at = Instant::now();
+                continue;
+            }
+
+            let Some(session) = self.shared.session.upgrade() else {
+                return Ok(());
+            };
+
+            let current_fetched = self.stats.fetched_bytes.load(Ordering::Relaxed);
+            if current_fetched > last_fetched {
+                last_fetched = current_fetched;
+                last_progress_at = Instant::now();
+                continue;
+            }
+
+            let stalled_for = last_progress_at.elapsed();
+            if stalled_for < Duration::from_secs(8) {
+                continue;
+            }
+
+            // Wake any idle peer requesters so piece stealing / endgame kicks in immediately.
+            self.new_pieces_notify.notify_waiters();
+
+            let pstats = self.peers.stats();
+
+            // Evict zombie inflight peers or deadweight slots blocking queued peers.
+            if stalled_for >= Duration::from_secs(12) || pstats.live as usize >= peer_limit.saturating_sub(8) {
+                let evicted = self.evict_stalled_peers(peer_limit);
+                if evicted > 0 {
+                    debug!(
+                        id = self.shared.id,
+                        evicted,
+                        "stall watchdog evicted zombie/deadweight peers"
+                    );
+                }
+            }
+
+            // Revive dead/not-needed peers when download has stalled >= 12s or 0 live peers remain.
+            if (pstats.live == 0 || stalled_for >= Duration::from_secs(12))
+                && last_revive_at.elapsed() >= Duration::from_secs(20)
+            {
+                last_revive_at = Instant::now();
+                self.reconnect_all_not_needed_peers();
+                let revived = self.revive_stalled_peers();
+                if revived > 0 {
+                    debug!(
+                        id = self.shared.id,
+                        revived,
+                        "stall watchdog revived dead peers for reconnect"
+                    );
+                }
+            }
+
+            // Refresh tracker & DHT peer discovery if stalled >= 20s (max once per 60s).
+            if (pstats.live == 0 || stalled_for >= Duration::from_secs(20))
+                && last_discovery_refresh_at.elapsed() >= Duration::from_secs(60)
+                && (!self.shared.trackers.is_empty() || session.get_dht().is_some())
+            {
+                last_discovery_refresh_at = Instant::now();
+                if let Some(peer_rx) = session.make_peer_rx_for_live(&self, true) {
+                    debug!(
+                        id = self.shared.id,
+                        stalled_secs = stalled_for.as_secs(),
+                        live_peers = pstats.live,
+                        "stall watchdog refreshing tracker/DHT peer discovery"
+                    );
+                    self.attach_peer_stream(peer_rx);
+                }
+            }
+        }
     }
 
     #[track_caller]
@@ -492,6 +679,7 @@ impl TorrentStateLive {
             tx,
             counters,
             first_message_received: AtomicBool::new(false),
+            choke_epoch: AtomicU64::new(0),
             cancel_token: self.cancellation_token.child_token(),
             client_name_and_version: self.shared.client_name_and_version().to_owned(),
         };
@@ -499,7 +687,8 @@ impl TorrentStateLive {
         let options = PeerConnectionOptions {
             connect_timeout: self.shared.options.peer_connect_timeout,
             read_write_timeout: self.shared.options.peer_read_write_timeout,
-            ..Default::default()
+            keep_alive_interval: self.shared.options.peer_keep_alive_interval,
+            max_request_window: self.shared.options.peer_max_request_window,
         };
         let peer_connection = PeerConnection::new(
             checked_peer.addr,
@@ -556,6 +745,7 @@ impl TorrentStateLive {
             tx,
             counters,
             first_message_received: AtomicBool::new(false),
+            choke_epoch: AtomicU64::new(0),
             cancel_token: state.cancellation_token.child_token(),
             client_name_and_version: state.shared.client_name_and_version().to_owned(),
         };
@@ -564,7 +754,8 @@ impl TorrentStateLive {
         let options = PeerConnectionOptions {
             connect_timeout: state.shared.options.peer_connect_timeout,
             read_write_timeout: state.shared.options.peer_read_write_timeout,
-            ..Default::default()
+            keep_alive_interval: state.shared.options.peer_keep_alive_interval,
+            max_request_window: state.shared.options.peer_max_request_window,
         };
         let peer_connection = PeerConnection::new(
             addr,
@@ -1008,7 +1199,7 @@ impl TorrentStateLive {
     }
 }
 
-const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
+const DEFAULT_PEER_REQUEST_WINDOW: usize = 256;
 
 struct PeerFlowControl {
     i_am_choked: bool,
@@ -1045,6 +1236,7 @@ struct PeerHandler {
     tx: PeerTx,
 
     first_message_received: AtomicBool,
+    choke_epoch: AtomicU64,
 
     cancel_token: CancellationToken,
 
@@ -1729,15 +1921,18 @@ impl PeerHandler {
             update_interest(self, true)?;
             aframe!(self.wait_for_request_slot()).await;
 
-            // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
+            // Capture choke epoch before reserving a piece so if the peer chokes us while
+            // streaming chunk requests for this piece, we immediately abort and re-acquire later.
+            let epoch = self.choke_epoch.load(Ordering::Acquire);
+
+            // Acquire a piece using the strategy: try steal (10x) → reserve → stall steal → steal (3x).
             let new_piece_notify = self.state.new_pieces_notify.notified();
             let next = match self.acquire_next_piece()? {
                 Some(next) => next,
                 None => {
                     debug!("no pieces to request");
                     match aframe!(tokio::time::timeout(
-                        // Half of default rw timeout not to race with it.
-                        Duration::from_secs(5),
+                        Duration::from_secs(2),
                         new_piece_notify
                     ))
                     .await
@@ -1758,6 +1953,10 @@ impl PeerHandler {
 
                 aframe!(self.wait_for_request_slot()).await;
 
+                if self.choke_epoch.load(Ordering::Acquire) != epoch {
+                    break;
+                }
+
                 self.state
                     .ratelimits
                     .prepare_for_download(NonZeroU32::new(request.length).unwrap())
@@ -1771,6 +1970,10 @@ impl PeerHandler {
                 }
 
                 aframe!(self.wait_for_request_slot()).await;
+
+                if self.choke_epoch.load(Ordering::Acquire) != epoch {
+                    break;
+                }
 
                 match self
                     .state
@@ -1811,7 +2014,29 @@ impl PeerHandler {
     }
 
     fn on_i_am_choked(&self) {
+        self.choke_epoch.fetch_add(1, Ordering::Release);
         self.lock_flow_control("i_am_choked = true").i_am_choked = true;
+
+        // Per BitTorrent BEP-3, choking implicitly discards pending requests on the remote peer.
+        // Clear our inflight request window and release owned pieces back to QUEUED immediately so
+        // other unchoked peers can finish them and our window isn't wedged upon later unchoke.
+        self.state
+            .peers
+            .with_live_mut(self.addr, "choke_clear_inflight", |live| {
+                live.clear_inflight_requests_on_choke();
+            });
+
+        let released = self
+            .state
+            .lock_write("choke_release_pieces")
+            .get_pieces_mut()
+            .map(|p| p.release_pieces_owned_by(self.addr))
+            .unwrap_or(0);
+
+        if released > 0 {
+            trace!(addr = %self.addr, released, "released pieces on choke");
+            self.state.new_pieces_notify.notify_waiters();
+        }
         self.notify_request_slots_changed();
     }
 
@@ -1854,7 +2079,10 @@ impl PeerHandler {
             .peers
             .with_live_mut(self.addr, "inflight_requests.remove", |h| {
                 match h.remove_inflight_request(&chunk_info) {
-                    RemoveInflightRequestResult::Expected => Ok(true),
+                    RemoveInflightRequestResult::Expected => {
+                        h.mark_chunk_received();
+                        Ok(true)
+                    }
                     RemoveInflightRequestResult::LateCanceled => {
                         trace!(?piece, "peer sent us a chunk we did not ask for");
                         Ok(false)

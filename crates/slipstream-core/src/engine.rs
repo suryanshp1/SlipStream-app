@@ -13,6 +13,7 @@ use std::{
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -22,8 +23,8 @@ use librqbit::{
     api::TorrentIdOrHash,
     limits::LimitsConfig,
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, DhtSessionConfig,
-    EncryptionMode, ListenerMode, ListenerOptions, ManagedTorrent, Session, SessionOptions,
-    SessionPersistenceConfig, TorrentStatsState,
+    EncryptionMode, ListenerMode, ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session,
+    SessionOptions, SessionPersistenceConfig, TorrentStatsState,
 };
 use librqbit_core::hash_id::Id20;
 use parking_lot::RwLock;
@@ -270,7 +271,12 @@ impl LibrqbitEngine {
                 connect: Some(ConnectionOptions {
                     proxy_url: cfg.socks5_proxy_url.clone().filter(|s| !s.trim().is_empty()),
                     enable_tcp: true,
-                    peer_opts: None,
+                    peer_opts: Some(PeerConnectionOptions {
+                        connect_timeout: Some(Duration::from_secs(8)),
+                        read_write_timeout: Some(Duration::from_secs(60)),
+                        keep_alive_interval: Some(Duration::from_secs(30)),
+                        max_request_window: Some(256),
+                    }),
                     encryption_mode: cfg.encryption_mode,
                 }),
                 ratelimits: LimitsConfig {
@@ -337,7 +343,7 @@ impl LibrqbitEngine {
     }
 
     fn summarize_handle(&self, id: usize, handle: &Arc<ManagedTorrent>) -> TorrentSummary {
-        let stats = handle.stats();
+        let stats = handle.summary_stats();
         let info_hash = hex::encode(handle.info_hash().0);
         let name = handle
             .name()

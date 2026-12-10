@@ -30,11 +30,9 @@ use parking_lot::RwLock;
 
 use tokio::sync::Notify;
 use tokio::time::timeout;
-use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 use tracing::debug_span;
-use tracing::trace;
 use tracing::warn;
 
 use crate::Session;
@@ -112,6 +110,7 @@ pub(crate) struct ManagedTorrentOptions {
     pub force_tracker_interval: Option<Duration>,
     pub peer_connect_timeout: Option<Duration>,
     pub peer_read_write_timeout: Option<Duration>,
+    pub peer_keep_alive_interval: Option<Duration>,
     pub peer_max_request_window: Option<usize>,
     pub allow_overwrite: bool,
     pub output_folder: PathBuf,
@@ -435,7 +434,7 @@ impl ManagedTorrent {
 
                     spawn_fatal_errors_receiver(t, rx, token);
                     if let Some(peer_rx) = peer_rx {
-                        spawn_peer_adder(&live, peer_rx);
+                        live.attach_peer_stream(peer_rx);
                     }
                     Ok(())
                 }
@@ -513,6 +512,15 @@ impl ManagedTorrent {
 
     /// Get stats.
     pub fn stats(&self) -> TorrentStats {
+        self.stats_inner(true)
+    }
+
+    /// Get lightweight stats without cloning per-file progress (for high-frequency UI/housekeeping).
+    pub fn summary_stats(&self) -> TorrentStats {
+        self.stats_inner(false)
+    }
+
+    fn stats_inner(&self, include_file_progress: bool) -> TorrentStats {
         use stats::TorrentStatsState as S;
         let mut resp = TorrentStats {
             total_bytes: self
@@ -543,7 +551,9 @@ impl ManagedTorrent {
                     resp.total_bytes = hns.total();
                     resp.progress_bytes = hns.progress();
                     resp.finished = hns.finished();
-                    resp.file_progress = p.chunk_tracker.per_file_have_bytes().to_owned();
+                    if include_file_progress {
+                        resp.file_progress = p.chunk_tracker.per_file_have_bytes().to_owned();
+                    }
                 }
                 ManagedTorrentState::Live(l) => {
                     resp.state = S::Live;
@@ -553,12 +563,14 @@ impl ManagedTorrent {
                     resp.progress_bytes = hns.progress();
                     resp.finished = hns.finished();
                     resp.uploaded_bytes = l.get_uploaded_bytes();
-                    resp.file_progress = l
-                        .lock_read("file_progress")
-                        .get_chunks()
-                        .ok()
-                        .map(|c| c.per_file_have_bytes().to_owned())
-                        .unwrap_or_default();
+                    if include_file_progress {
+                        resp.file_progress = l
+                            .lock_read("file_progress")
+                            .get_chunks()
+                            .ok()
+                            .map(|c| c.per_file_have_bytes().to_owned())
+                            .unwrap_or_default();
+                    }
                     resp.live = Some(live_stats);
                 }
                 ManagedTorrentState::Error(e) => {
@@ -688,46 +700,6 @@ fn spawn_fatal_errors_receiver(
                 );
             }
             Ok(())
-        },
-    );
-}
-
-fn spawn_peer_adder(live: &Arc<TorrentStateLive>, mut peer_rx: PeerStream) {
-    live.spawn(
-        debug_span!(parent: live.torrent().span.clone(), "external_peer_adder"),
-        format!("[{}]external_peer_adder", live.shared.id),
-        {
-            let live = live.clone();
-            async move {
-                let live = {
-                    let weak = Arc::downgrade(&live);
-                    drop(live);
-                    weak
-                };
-
-                loop {
-                    match timeout(Duration::from_secs(5), peer_rx.next()).await {
-                        Ok(Some(peer)) => {
-                            trace!(?peer, "received peer");
-                            let live = match live.upgrade() {
-                                Some(live) => live,
-                                None => return Ok(()),
-                            };
-                            live.add_peer_if_not_seen(peer)?;
-                        }
-                        Ok(None) => {
-                            debug!("peer_rx closed, closing peer adder");
-                            return Ok(());
-                        }
-                        // If timeout, check if the torrent is live.
-                        Err(_) if live.strong_count() == 0 => {
-                            debug!("timed out waiting for peers, torrent isn't live, closing peer adder");
-                            return Ok(());
-                        }
-                        Err(_) => continue,
-                    }
-                }
-            }
         },
     );
 }

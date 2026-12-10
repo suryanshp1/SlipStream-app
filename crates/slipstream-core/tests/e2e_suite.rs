@@ -268,3 +268,117 @@ async fn test_e2e_daemon_http206_qbit_api_unix_socket_and_fail_closed_vpn() {
 
     let _ = std::fs::remove_dir_all(&tmp_app_dir);
 }
+
+#[tokio::test]
+async fn test_e2e_pause_resume_consistency_and_high_throughput_prefer_mode() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let tmp_root = std::env::temp_dir().join(format!("slipstream-pr-{}", uuid::Uuid::new_v4()));
+    let seeder_dir = tmp_root.join("seeder");
+    let leecher_dir = tmp_root.join("leecher");
+    std::fs::create_dir_all(&seeder_dir).unwrap();
+    std::fs::create_dir_all(&leecher_dir).unwrap();
+
+    // 4 MiB payload across multiple pieces to exercise pipelining, pause/resume, and completion.
+    let payload_len = 4 * 1024 * 1024usize;
+    let payload_file = seeder_dir.join("large_blob.bin");
+    let payload: Vec<u8> = (0..payload_len).map(|i| ((i * 31) % 251) as u8).collect();
+    std::fs::write(&payload_file, &payload).unwrap();
+
+    let seeder = Session::new_with_opts(
+        seeder_dir.clone(),
+        SessionOptions {
+            dht: None,
+            disable_trackers: true,
+            disable_local_service_discovery: true,
+            ipv4_only: true,
+            listen: Some(ListenerOptions {
+                mode: ListenerMode::TcpOnly,
+                listen_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+                enable_upnp_port_forwarding: false,
+                ..Default::default()
+            }),
+            connect: Some(ConnectionOptions {
+                enable_tcp: true,
+                proxy_url: None,
+                peer_opts: Some(librqbit::PeerConnectionOptions {
+                    connect_timeout: Some(Duration::from_secs(8)),
+                    read_write_timeout: Some(Duration::from_secs(60)),
+                    keep_alive_interval: Some(Duration::from_secs(30)),
+                    max_request_window: Some(256),
+                }),
+                encryption_mode: EncryptionMode::Prefer,
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let seeder_addr = seeder.listen_addr().unwrap();
+    let (created, _seeder_handle) = seeder
+        .create_and_serve_torrent(&payload_file, Default::default())
+        .await
+        .unwrap();
+    let torrent_bytes = created.as_bytes().unwrap();
+
+    let leecher = Session::new_with_opts(
+        leecher_dir.clone(),
+        SessionOptions {
+            dht: None,
+            disable_trackers: true,
+            disable_local_service_discovery: true,
+            ipv4_only: true,
+            listen: None,
+            connect: Some(ConnectionOptions {
+                enable_tcp: true,
+                proxy_url: None,
+                peer_opts: Some(librqbit::PeerConnectionOptions {
+                    connect_timeout: Some(Duration::from_secs(8)),
+                    read_write_timeout: Some(Duration::from_secs(60)),
+                    keep_alive_interval: Some(Duration::from_secs(30)),
+                    max_request_window: Some(256),
+                }),
+                encryption_mode: EncryptionMode::Prefer,
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let added = leecher
+        .add_torrent(
+            AddTorrent::from_bytes(torrent_bytes),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                initial_peers: Some(vec![seeder_addr]),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap();
+
+    // Pause briefly mid-startup/transfer, then resume and verify clean completion + summary_stats().
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let _ = leecher.pause(&added).await;
+    let _ = leecher.unpause(&added).await;
+
+    tokio::time::timeout(Duration::from_secs(20), added.wait_until_completed())
+        .await
+        .expect("Pause/resume transfer timed out")
+        .expect("Pause/resume transfer failed");
+
+    let summary = added.summary_stats();
+    assert!(summary.finished, "summary_stats() must report finished=true");
+    assert_eq!(summary.progress_bytes, payload_len as u64);
+
+    let downloaded = std::fs::read(leecher_dir.join("large_blob.bin")).unwrap();
+    assert_eq!(downloaded, payload, "Downloaded 4 MiB payload must match byte-for-byte");
+
+    seeder.stop().await;
+    leecher.stop().await;
+    let _ = std::fs::remove_dir_all(&tmp_root);
+}

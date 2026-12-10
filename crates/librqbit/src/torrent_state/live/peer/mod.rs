@@ -3,6 +3,7 @@ pub mod stats;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, atomic::Ordering};
+use std::time::{Duration, Instant};
 
 use librqbit_core::hash_id::Id20;
 use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
@@ -84,6 +85,18 @@ impl Peer {
         } else {
             None
         }
+    }
+
+    pub(crate) fn revive_dead_peer(&mut self, counters: &PeerStates) -> Option<SocketAddr> {
+        if let PeerState::Dead = self.get_state() {
+            let addr = self.outgoing_address?;
+            if self.addr == addr {
+                self.stats.reset_backoff();
+                self.set_state(PeerState::Queued, counters);
+                return Some(addr);
+            }
+        }
+        None
     }
 }
 
@@ -280,6 +293,9 @@ pub(crate) struct LivePeerState {
     pub tx: PeerTx,
 
     pub connection_kind: ConnectionKind,
+
+    pub connected_at: Instant,
+    pub last_chunk_at: Option<Instant>,
 }
 
 impl LivePeerState {
@@ -300,7 +316,33 @@ impl LivePeerState {
             request_slots_changed: Default::default(),
             tx,
             connection_kind,
+            connected_at: Instant::now(),
+            last_chunk_at: None,
         }
+    }
+
+    pub fn idle_duration(&self) -> Duration {
+        self.last_chunk_at.unwrap_or(self.connected_at).elapsed()
+    }
+
+    pub fn has_inflight_requests(&self) -> bool {
+        !self.inflight_requests.is_empty()
+    }
+
+    pub fn mark_chunk_received(&mut self) {
+        self.last_chunk_at = Some(Instant::now());
+    }
+
+    pub fn clear_inflight_requests_on_choke(&mut self) -> usize {
+        let cleared = self.inflight_requests.len();
+        if cleared > 0 {
+            self.inflight_requests.clear();
+            self.late_cancelled_request_tolerance = self
+                .late_cancelled_request_tolerance
+                .saturating_add(u32::try_from(cleared).unwrap_or(u32::MAX));
+            self.request_slots_changed.notify_waiters();
+        }
+        cleared
     }
 
     pub fn has_full_torrent(&self, total_pieces: usize) -> bool {
@@ -371,4 +413,57 @@ pub(crate) enum RemoveInflightRequestResult {
     Expected,
     LateCanceled,
     Unexpected,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use librqbit_core::lengths::Lengths;
+
+    #[test]
+    fn test_clear_inflight_requests_on_choke_preserves_late_cancel_tolerance() {
+        let (tx, _rx) = unbounded_channel();
+        let mut live = LivePeerState::new(Id20::default(), tx, true, ConnectionKind::Tcp);
+        let lengths = Lengths::new(65536, 32768).unwrap();
+        let p0 = lengths.validate_piece_index(0).unwrap();
+        let chunks: Vec<ChunkInfo> = lengths.iter_chunk_infos(p0).collect();
+        assert_eq!(chunks.len(), 2);
+
+        assert!(live.add_inflight_request(chunks[0]));
+        assert!(live.add_inflight_request(chunks[1]));
+        assert_eq!(live.requested_inflight_count(), 2);
+
+        let cleared = live.clear_inflight_requests_on_choke();
+        assert_eq!(cleared, 2);
+        assert_eq!(live.requested_inflight_count(), 0);
+
+        // Any chunk already in-flight on the wire before choke is accepted as LateCanceled instead of killing the peer.
+        assert!(matches!(
+            live.remove_inflight_request(&chunks[0]),
+            RemoveInflightRequestResult::LateCanceled
+        ));
+        assert!(matches!(
+            live.remove_inflight_request(&chunks[1]),
+            RemoveInflightRequestResult::LateCanceled
+        ));
+        assert!(matches!(
+            live.remove_inflight_request(&chunks[0]),
+            RemoveInflightRequestResult::Unexpected
+        ));
+    }
+
+    #[test]
+    fn test_revive_dead_peer_resets_backoff_and_requeues() {
+        let states = PeerStates {
+            session_stats: Default::default(),
+            live_outgoing_peers: Default::default(),
+            stats: Default::default(),
+            states: Default::default(),
+        };
+        let addr: SocketAddr = "127.0.0.1:51413".parse().unwrap();
+        let mut peer = Peer::new_with_outgoing_address(addr);
+        peer.set_state(PeerState::Dead, &states);
+        assert_eq!(peer.revive_dead_peer(&states), Some(addr));
+        assert!(matches!(peer.get_state(), PeerState::Queued));
+    }
 }

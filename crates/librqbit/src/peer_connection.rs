@@ -196,10 +196,10 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
     ) -> Result<()> {
         use tokio::io::AsyncWriteExt;
 
-        let rwtimeout = self
+        let handshake_timeout = self
             .options
-            .read_write_timeout
-            .unwrap_or_else(|| Duration::from_secs(10));
+            .connect_timeout
+            .unwrap_or_else(|| Duration::from_secs(8));
 
         if incoming.handshake.info_hash != self.info_hash {
             return Err(Error::WrongInfoHash);
@@ -219,7 +219,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         let hlen = my_handshake.serialize_unchecked_len(&mut *write_buf);
         with_timeout(
             "writing handshake",
-            rwtimeout,
+            handshake_timeout,
             incoming
                 .writer
                 .write_all(&write_buf[..hlen])
@@ -252,15 +252,11 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         have_broadcast: tokio::sync::broadcast::Receiver<ValidPieceIndex>,
     ) -> Result<()> {
         use tokio::io::AsyncWriteExt;
-        let rwtimeout = self
-            .options
-            .read_write_timeout
-            .unwrap_or_else(|| Duration::from_secs(10));
-
         let connect_timeout = self
             .options
             .connect_timeout
-            .unwrap_or_else(|| Duration::from_secs(10));
+            .unwrap_or_else(|| Duration::from_secs(8));
+        let handshake_timeout = connect_timeout;
 
         let now = Instant::now();
         let enc_mode = self.connector.encryption_mode();
@@ -278,7 +274,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 .await?;
                 with_timeout(
                     "writing",
-                    rwtimeout,
+                    handshake_timeout,
                     write
                         .write_all(&write_buf[..hsz])
                         .map_err(Error::WriteHandshake),
@@ -296,7 +292,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 let combined = CombinedRw { r: read, w: write };
                 let mse = with_timeout(
                     "mse handshake",
-                    rwtimeout,
+                    handshake_timeout,
                     slipstream_mse::handshake_outbound(
                         combined,
                         &self.info_hash.0,
@@ -324,7 +320,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                 let combined = CombinedRw { r: read, w: write };
                 match with_timeout(
                     "mse handshake",
-                    rwtimeout,
+                    handshake_timeout,
                     slipstream_mse::handshake_outbound(
                         combined,
                         &self.info_hash.0,
@@ -354,7 +350,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                         .await?;
                         with_timeout(
                             "writing",
-                            rwtimeout,
+                            handshake_timeout,
                             write2
                                 .write_all(&write_buf[..hsz])
                                 .map_err(Error::WriteHandshake),
@@ -370,7 +366,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             self.handler.on_connected(now.elapsed());
 
             let mut read_buf = ReadBuf::new();
-            let h = read_buf.read_handshake(&mut read, rwtimeout).await?;
+            let h = read_buf.read_handshake(&mut read, handshake_timeout).await?;
             let handshake_supports_extended = h.supports_extended();
             trace!(
                 peer_id=?h.peer_id,
@@ -418,7 +414,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         let rwtimeout = self
             .options
             .read_write_timeout
-            .unwrap_or_else(|| Duration::from_secs(10));
+            .unwrap_or_else(|| Duration::from_secs(60));
 
         let extended_handshake: RwLock<Option<PeerExtendedMessageIds>> = RwLock::new(None);
         let extended_handshake_ref = &extended_handshake;
@@ -446,7 +442,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             let keep_alive_interval = self
                 .options
                 .keep_alive_interval
-                .unwrap_or_else(|| Duration::from_secs(120));
+                .unwrap_or_else(|| Duration::from_secs(30));
 
             if self.handler.should_send_bitfield() {
                 let len = self
@@ -472,6 +468,7 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
             trace!("sent unchoke");
 
             let mut broadcast_closed = false;
+            let mut write_count: u32 = 0;
 
             loop {
                 let req = loop {
@@ -501,7 +498,10 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
                     };
                 };
 
-                tokio::task::yield_now().await;
+                write_count = write_count.wrapping_add(1);
+                if write_count.is_multiple_of(32) {
+                    tokio::task::yield_now().await;
+                }
 
                 let mut uploaded_add = None;
 
@@ -599,11 +599,15 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         };
 
         let reader = async move {
+            let mut read_count: u32 = 0;
             loop {
                 let message = read_buf.read_message(&mut read, rwtimeout).await?;
                 trace!("received: {:?}", &message);
 
-                tokio::task::yield_now().await;
+                read_count = read_count.wrapping_add(1);
+                if read_count.is_multiple_of(32) {
+                    tokio::task::yield_now().await;
+                }
 
                 if let Message::Extended(ExtendedMessage::Handshake(h)) = &message {
                     *extended_handshake_ref.write() = Some(h.peer_extended_messages());

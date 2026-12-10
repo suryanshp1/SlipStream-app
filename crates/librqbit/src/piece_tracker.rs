@@ -24,11 +24,15 @@ use crate::{
     type_aliases::{FileInfos, FilePriorities, PeerHandle},
 };
 
+const STALLED_PIECE_STEAL_TIMEOUT: Duration = Duration::from_secs(6);
+const ENDGAME_NO_AVG_STEAL_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Tracks a piece currently being downloaded.
 #[derive(Debug, Clone)]
 pub struct InflightPiece {
     pub peer: PeerHandle,
     pub started: Instant,
+    pub last_progress: Instant,
 }
 
 /// Result of attempting to acquire a piece.
@@ -147,27 +151,43 @@ impl PieceTracker {
 
         // Then check queued pieces: Rarest-First when piece_availability is provided,
         // or Sequential file-priority order when `piece_availability` is `None`.
-        let mut queued: Vec<_> = self
-            .chunks
-            .iter_queued_pieces(req.file_priorities, req.file_infos)
-            .filter(|p| (req.peer_has_piece)(*p))
-            .collect();
+        // Zero-allocation single-pass selection avoids Vec allocation & O(N log N) sort under write lock.
+        let mut has_any_queued = false;
+        let next_piece = {
+            let mut iter = self
+                .chunks
+                .iter_queued_pieces(req.file_priorities, req.file_infos)
+                .inspect(|_| has_any_queued = true)
+                .filter(|p| (req.peer_has_piece)(*p));
 
-        if let Some(avail) = req.piece_availability {
-            queued.sort_by_key(|p| {
-                avail
-                    .get(p.get_usize())
-                    .copied()
-                    .unwrap_or(u16::MAX)
-            });
-        }
+            if let Some(avail) = req.piece_availability {
+                iter.min_by_key(|p| avail.get(p.get_usize()).copied().unwrap_or(u16::MAX))
+            } else {
+                iter.next()
+            }
+        };
 
-        if let Some(piece) = queued.into_iter().next() {
+        if let Some(piece) = next_piece {
             return self.reserve_piece(piece, req.peer);
         }
 
-        // 3. Try steal with 3x threshold (moderately slow peer)
+        // 3. Rescue any in-flight piece that has stopped making chunk progress (even if this peer
+        //    has no average download time yet, e.g., freshly connected fast seeder at tail).
+        if let Some(result) = self.try_steal_stalled(&req, STALLED_PIECE_STEAL_TIMEOUT) {
+            return result;
+        }
+
+        // 4. Try steal with 3x threshold (moderately slow peer)
         if let Some(result) = self.try_steal(&req, 3.0) {
+            return result;
+        }
+
+        // 5. Endgame fallback: when no queued pieces remain for anyone and this peer has no
+        //    measured average yet, steal pieces idle >= 2s so tail pieces don't hang at 99%.
+        if !has_any_queued
+            && req.peer_avg_time.is_none()
+            && let Some(result) = self.try_steal_stalled(&req, ENDGAME_NO_AVG_STEAL_TIMEOUT)
+        {
             return result;
         }
 
@@ -177,14 +197,52 @@ impl PieceTracker {
     /// Reserve a piece: remove from queue, add to inflight.
     fn reserve_piece(&mut self, piece: ValidPieceIndex, peer: PeerHandle) -> AcquireResult {
         self.chunks.reserve_needed_piece(piece);
+        let now = Instant::now();
         self.inflight.insert(
             piece,
             InflightPiece {
                 peer,
-                started: Instant::now(),
+                started: now,
+                last_progress: now,
             },
         );
         AcquireResult::Reserved(piece)
+    }
+
+    /// Steal an in-flight piece from another peer whose chunk progress has stalled for at least `stall_timeout`.
+    fn try_steal_stalled<I, P, S>(
+        &mut self,
+        req: &AcquireRequest<I, P, S>,
+        stall_timeout: Duration,
+    ) -> Option<AcquireResult>
+    where
+        I: Iterator<Item = ValidPieceIndex>,
+        P: Fn(ValidPieceIndex) -> bool,
+        S: Fn(ValidPieceIndex) -> bool,
+    {
+        let (piece, old_peer, _) = self
+            .inflight
+            .iter()
+            .filter(|(_, info)| info.peer != req.peer)
+            .filter(|(p, _)| (req.peer_has_piece)(**p))
+            .map(|(p, info)| (*p, info.peer, info.last_progress.elapsed()))
+            .filter(|(_, _, idle)| *idle >= stall_timeout)
+            .max_by_key(|(_, _, idle)| *idle)?;
+
+        if !(req.can_steal)(piece) {
+            return None;
+        }
+
+        let now = Instant::now();
+        let info = self.inflight.get_mut(&piece)?;
+        info.peer = req.peer;
+        info.started = now;
+        info.last_progress = now;
+
+        Some(AcquireResult::Stolen {
+            piece,
+            from_peer: old_peer,
+        })
     }
 
     /// Try to steal a piece from a slower peer.
@@ -218,9 +276,11 @@ impl PieceTracker {
         }
 
         // Update ownership (piece stays in inflight, just changes owner)
+        let now = Instant::now();
         let info = self.inflight.get_mut(&piece)?;
         info.peer = req.peer;
-        info.started = Instant::now();
+        info.started = now;
+        info.last_progress = now;
 
         Some(AcquireResult::Stolen {
             piece,
@@ -297,7 +357,13 @@ impl PieceTracker {
         &mut self,
         piece: &Piece<ByteBuf<'_>>,
     ) -> Option<ChunkMarkingResult> {
-        self.chunks.mark_chunk_downloaded(piece)
+        let res = self.chunks.mark_chunk_downloaded(piece)?;
+        if let Some(piece_idx) = self.chunks.get_lengths().validate_piece_index(piece.index)
+            && let Some(inflight) = self.inflight.get_mut(&piece_idx)
+        {
+            inflight.last_progress = Instant::now();
+        }
+        Some(res)
     }
 
     /// Update which files are selected for download.
@@ -851,5 +917,99 @@ mod tests {
             AcquireResult::Reserved(p) => assert_eq!(p.get(), 2, "Must pick rarest piece #2 first"),
             other => panic!("Expected Reserved(2), got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_stalled_piece_stolen_without_peer_avg_time() {
+        let chunks = make_test_chunk_tracker(2);
+        let mut tracker = PieceTracker::new(chunks);
+        let file_infos = make_test_file_infos(2);
+        let file_priorities = make_default_file_priorities(&file_infos);
+
+        let peer_a = peer(1);
+        let peer_b = peer(2);
+
+        // Peer A reserves piece 0, and piece 4/1 isn't there — only 2 pieces: 0 and 1
+        let p0 = match tracker.acquire_piece(AcquireRequest {
+            peer: peer_a,
+            peer_avg_time: None,
+            priority_pieces: std::iter::empty(),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            peer_has_piece: |p| p.get() == 0,
+            can_steal: |_| true,
+            piece_availability: None,
+        }) {
+            AcquireResult::Reserved(p) => p,
+            other => panic!("Expected Reserved, got {:?}", other),
+        };
+
+        // Backdate last_progress beyond STALLED_PIECE_STEAL_TIMEOUT so Peer B (even with peer_avg_time == None) rescues it.
+        tracker.inflight.get_mut(&p0).unwrap().last_progress =
+            Instant::now() - STALLED_PIECE_STEAL_TIMEOUT - Duration::from_secs(1);
+
+        let result = tracker.acquire_piece(AcquireRequest {
+            peer: peer_b,
+            peer_avg_time: None,
+            priority_pieces: std::iter::empty(),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            peer_has_piece: |p| p == p0,
+            can_steal: |_| true,
+            piece_availability: None,
+        });
+
+        match result {
+            AcquireResult::Stolen { piece, from_peer } => {
+                assert_eq!(piece, p0);
+                assert_eq!(from_peer, peer_a);
+                assert_eq!(tracker.get_inflight(p0).unwrap().peer, peer_b);
+            }
+            other => panic!("Expected Stolen for stalled piece without avg time, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_chunk_progress_prevents_premature_stall_steal() {
+        let chunks = make_test_chunk_tracker(1);
+        let mut tracker = PieceTracker::new(chunks);
+        let file_infos = make_test_file_infos(1);
+        let file_priorities = make_default_file_priorities(&file_infos);
+
+        let peer_a = peer(1);
+        let peer_b = peer(2);
+
+        let p0 = match tracker.acquire_piece(AcquireRequest {
+            peer: peer_a,
+            peer_avg_time: None,
+            priority_pieces: std::iter::empty(),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+            piece_availability: None,
+        }) {
+            AcquireResult::Reserved(p) => p,
+            other => panic!("Expected Reserved, got {:?}", other),
+        };
+
+        // Even if started was long ago, a recent chunk mark resets last_progress so try_steal_stalled leaves it alone.
+        tracker.inflight.get_mut(&p0).unwrap().started = Instant::now() - Duration::from_secs(30);
+        tracker.inflight.get_mut(&p0).unwrap().last_progress = Instant::now() - Duration::from_secs(30);
+        let payload_buf = vec![0u8; 16384];
+        let dummy = Piece::from_data(p0.get(), 0, &payload_buf[..]);
+        let _ = tracker.mark_chunk_downloaded(&dummy);
+
+        let req = AcquireRequest {
+            peer: peer_b,
+            peer_avg_time: None,
+            priority_pieces: std::iter::empty(),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+            piece_availability: None,
+        };
+        assert!(tracker.try_steal_stalled(&req, STALLED_PIECE_STEAL_TIMEOUT).is_none());
     }
 }

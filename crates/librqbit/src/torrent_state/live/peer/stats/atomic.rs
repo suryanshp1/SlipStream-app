@@ -51,10 +51,10 @@ impl PeerCountersAtomic {
 
 fn backoff() -> ExponentialBackoff {
     ExponentialBuilder::new()
-        .with_min_delay(Duration::from_secs(10))
-        .with_factor(6.)
+        .with_min_delay(Duration::from_secs(3))
+        .with_factor(2.)
         .with_jitter()
-        .with_max_delay(Duration::from_secs(3600))
+        .with_max_delay(Duration::from_secs(120))
         .with_total_delay(Some(Duration::from_secs(86400)))
         .without_max_times()
         .build()

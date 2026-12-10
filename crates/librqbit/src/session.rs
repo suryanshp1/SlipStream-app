@@ -691,10 +691,12 @@ impl Session {
                 }
             }
 
-            const DEFAULT_BLOCKING_THREADS_IF_NOT_SET: usize = 8;
+            let default_blocking_threads = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(8, 32))
+                .unwrap_or(16);
             let spawner = BlockingSpawner::new(
                 opts.runtime_worker_threads
-                    .unwrap_or(DEFAULT_BLOCKING_THREADS_IF_NOT_SET),
+                    .unwrap_or(default_blocking_threads),
             );
 
             let (persistence, bitv_factory) = persistence_factory(&opts, spawner.clone())
@@ -1400,6 +1402,7 @@ impl Session {
                     force_tracker_interval: opts.force_tracker_interval,
                     peer_connect_timeout: peer_opts.connect_timeout,
                     peer_read_write_timeout: peer_opts.read_write_timeout,
+                    peer_keep_alive_interval: peer_opts.keep_alive_interval,
                     peer_max_request_window: peer_opts.max_request_window,
                     allow_overwrite: opts.overwrite,
                     output_folder,
@@ -1572,6 +1575,22 @@ impl Session {
             announce,
             t.shared().options.force_tracker_interval,
             t.shared().options.initial_peers.clone(),
+            is_private,
+        )
+    }
+
+    pub(crate) fn make_peer_rx_for_live(
+        self: &Arc<Self>,
+        live: &crate::torrent_state::TorrentStateLive,
+        announce: bool,
+    ) -> Option<PeerStream> {
+        let is_private = live.info().info().private;
+        self.make_peer_rx(
+            live.info_hash(),
+            live.shared.trackers.iter().cloned().collect(),
+            announce,
+            live.shared.options.force_tracker_interval,
+            live.shared.options.initial_peers.clone(),
             is_private,
         )
     }

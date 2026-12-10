@@ -9,8 +9,8 @@ use futures::TryFutureExt;
 use peer_binary_protocol::{Handshake, Message, MessageDeserializeError};
 use tokio::io::AsyncReadExt;
 
-// This should be greater than MAX_MSG_LEN
-const BUFLEN: usize = 0x8000; // 32kb
+// This should be greater than MAX_MSG_LEN; 128 KiB batches multiple 16 KiB chunks per syscall.
+const BUFLEN: usize = 0x20000; // 128kb
 
 /// A ringbuffer for reading bittorrent messages from socket.
 /// Messages may thus span 2 slices (notably, Piece message and UtMetadata messages), which is reflected in their contents.
@@ -95,10 +95,9 @@ impl ReadBuf {
     // in the middle of bencoded data (as we only can deserialize bencode from a single slice).
     fn make_contiguous(&mut self) -> Result<()> {
         if self.is_contiguous() {
-            #[allow(clippy::cast_possible_truncation)]
             return Err(Error::BugReadBufMakeContiguous {
-                start: self.start as u16,
-                len: self.len as u16,
+                start: self.start,
+                len: self.len,
             });
         }
 
@@ -188,8 +187,7 @@ impl ReadBuf {
                     while need_additional_bytes > 0 {
                         if self.is_full() {
                             return Err(Error::ReadBufFull {
-                                #[allow(clippy::cast_possible_truncation)]
-                                need_additional_bytes: need_additional_bytes as u16,
+                                need_additional_bytes,
                             });
                         }
                         let size = with_timeout(

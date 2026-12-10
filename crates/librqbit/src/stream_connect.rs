@@ -268,12 +268,11 @@ impl StreamConnector {
                 None => return Ok(None),
             };
 
-            // Give TCP priority as it's more mature and simpler.
+            // Give TCP a brief 250ms head start before racing uTP (Happy Eyeballs style).
             if self.enable_tcp {
-                // wait until either 1 second has passed or TCP failed.
                 tokio::select! {
                     _ = tcp_failed_notify.notified() => {},
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                 }
             }
 
