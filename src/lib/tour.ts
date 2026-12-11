@@ -7,6 +7,11 @@ export interface TourShortcutHint {
   label: string;
 }
 
+export interface TourCodeSnippet {
+  label: string;
+  code: string;
+}
+
 export interface TourStep {
   id: string;
   title: string;
@@ -16,6 +21,7 @@ export interface TourStep {
   targetSelector: string | null;
   preferredPlacement: TourPlacement;
   shortcuts?: TourShortcutHint[];
+  codeSnippet?: TourCodeSnippet;
 }
 
 export const ONBOARDING_STORAGE_KEY = 'slipstream.onboarding.v1';
@@ -93,6 +99,26 @@ export const ONBOARDING_STEPS: TourStep[] = [
     view: 'all',
     targetSelector: '[data-tour="sidebar-telemetry"]',
     preferredPlacement: 'right',
+  },
+  {
+    id: 'mcp-agents',
+    title: 'AI Agents via MCP (stdio)',
+    description:
+      'Connect Claude Desktop, Cursor, or Antigravity directly to Slipstream via slipstream-cli mcp over the 0600 ipc.sock socket. Agents can search indexers, inspect file trees, and queue downloads paused by default under VPN Sentinel & Malware Shield.',
+    tip: 'Copy the mcpServers JSON from Preferences anytime—downloads start paused and block risky executables unless explicitly approved.',
+    view: 'settings',
+    targetSelector: '[data-tour="mcp-integration"]',
+    preferredPlacement: 'left',
+    shortcuts: [
+      { keys: 'search_torrents', label: 'VPN-bound search' },
+      { keys: 'inspect_torrent', label: 'Malware pre-flight' },
+      { keys: 'download_torrent', label: 'Paused by default' },
+      { keys: 'vpn_status', label: 'Kill-switch audit' },
+    ],
+    codeSnippet: {
+      label: 'mcpServers JSON (Claude / Cursor / Antigravity)',
+      code: `"slipstream": { "command": "/Applications/Slipstream.app/Contents/MacOS/slipstream-cli", "args": ["mcp"] }`,
+    },
   },
   {
     id: 'command-palette',

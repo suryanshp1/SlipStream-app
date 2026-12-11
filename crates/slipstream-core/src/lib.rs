@@ -1,6 +1,7 @@
 pub mod automation;
 pub mod daemon;
 pub mod engine;
+pub mod mcp;
 pub mod power;
 pub mod search;
 pub mod security;

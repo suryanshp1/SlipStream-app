@@ -119,12 +119,24 @@ slipstream-cli stream <id|hash> iina
 | `vpn` | Run live kernel `IP_BOUND_IF` & macOS Tahoe DNS leak check |
 | `stream <id\|hash> [iina\|vlc]` | Launch HTTP 206 byte-range stream in IINA or VLC |
 | `search <query>` | Search across built-in engines + Torznab / Cardigann |
+| `mcp` | Run Model Context Protocol (`stdio`) server for AI agents over `ipc.sock` |
 
 </details>
 
-### Raycast & Apple Shortcuts
+### Raycast, Apple Shortcuts & MCP (AI Agents)
 - **Raycast**: Load [`raycast-extension/`](raycast-extension/) to view transfers, add magnets, verify the VPN kernel lock, and launch IINA streams without waking the UI.
 - **Apple Shortcuts**: Use [`apple-shortcuts/slipstream-shortcut-runner.sh`](apple-shortcuts/slipstream-shortcut-runner.sh) in a **Run Shell Script** action to automate transfers over `ipc.sock`.
+- **MCP (`stdio`)**: Connect Claude Desktop, Cursor, Antigravity, or any MCP host directly over `ipc.sock` (`vpn_status`, `search_torrents`, `inspect_torrent`, `download_torrent` paused-by-default with Malware Shield gate, `list_transfers`, `control_transfer`):
+  ```json
+  {
+    "mcpServers": {
+      "slipstream": {
+        "command": "slipstream-cli",
+        "args": ["mcp"]
+      }
+    }
+  }
+  ```
 
 ---
 

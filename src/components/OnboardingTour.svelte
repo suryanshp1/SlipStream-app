@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { ArrowLeft, ArrowRight, Check, Sparkles, X } from 'lucide-svelte';
+  import { ArrowLeft, ArrowRight, Check, Copy, Sparkles, X } from 'lucide-svelte';
   import type { TourPlacement, TourStep } from '../lib/tour';
 
   interface RectBox {
@@ -38,6 +38,19 @@
   let cardWidth = $state(DEFAULT_CARD_WIDTH);
   let cardHeight = $state(DEFAULT_CARD_HEIGHT);
   let primaryBtnEl = $state<HTMLButtonElement | null>(null);
+  let copiedSnippet = $state(false);
+
+  async function copySnippet(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copiedSnippet = true;
+      setTimeout(() => {
+        copiedSnippet = false;
+      }, 1600);
+    } catch {
+      // Ignore clipboard permission errors
+    }
+  }
 
   let step = $derived(steps[currentStepIndex] ?? steps[0]);
   let isFirst = $derived(currentStepIndex === 0);
@@ -165,13 +178,18 @@
   $effect(() => {
     // Re-measure whenever the active step changes (including after view switches)
     const _idx = currentStepIndex;
-    const _sel = step.targetSelector;
+    const sel = step.targetSelector;
+    copiedSnippet = false;
     let cancelled = false;
     let settleTimer: ReturnType<typeof setTimeout> | undefined;
 
     (async () => {
       await tick();
       if (cancelled) return;
+      if (sel) {
+        const el = document.querySelector(sel) as HTMLElement | null;
+        el?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
       requestAnimationFrame(() => {
         if (!cancelled) measureTarget();
       });
@@ -302,6 +320,28 @@
             <span>{sc.label}</span>
           </div>
         {/each}
+      </div>
+    {/if}
+
+    {#if step.codeSnippet}
+      <div class="tour-code-box">
+        <div class="tour-code-head">
+          <span>{step.codeSnippet.label}</span>
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            onclick={() => copySnippet(step.codeSnippet!.code)}
+          >
+            {#if copiedSnippet}
+              <Check size={11} strokeWidth={2.3} />
+              <span>Copied</span>
+            {:else}
+              <Copy size={11} strokeWidth={2} />
+              <span>Copy</span>
+            {/if}
+          </button>
+        </div>
+        <code class="tour-code mono">{step.codeSnippet.code}</code>
       </div>
     {/if}
 
@@ -489,6 +529,35 @@
     font-size: 11.5px;
     line-height: 1.42;
     border-left: 2.5px solid var(--accent-cyan);
+  }
+
+  .tour-code-box {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-subtle);
+    padding: 7px 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .tour-code-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 10.5px;
+    font-weight: 640;
+    color: var(--text-muted);
+  }
+
+  .tour-code {
+    font-size: 10.5px;
+    line-height: 1.45;
+    color: var(--text-primary);
+    white-space: pre-wrap;
+    word-break: break-all;
+    user-select: text;
   }
 
   .tour-footer {

@@ -139,7 +139,11 @@
   function goToTourStep(index: number) {
     const clamped = Math.max(0, Math.min(ONBOARDING_STEPS.length - 1, index));
     tourStepIndex = clamped;
-    activeView = ONBOARDING_STEPS[clamped].view;
+    const nextView = ONBOARDING_STEPS[clamped].view;
+    activeView = nextView;
+    if (nextView === 'settings') {
+      loadSettingsAndInterfaces();
+    }
   }
 
   function closeTour() {
@@ -864,6 +868,27 @@
         hint: '⌘,',
         run: () => {
           activeView = 'settings';
+        },
+      },
+      {
+        label: 'Setup MCP Server for AI Agents (Preferences)',
+        hint: 'MCP',
+        run: () => {
+          activeView = 'settings';
+          loadSettingsAndInterfaces();
+          requestAnimationFrame(() => {
+            document.querySelector('[data-tour="mcp-integration"]')?.scrollIntoView({ block: 'nearest' });
+          });
+        },
+      },
+      {
+        label: 'Guided Tour: How to Use MCP with AI Agents',
+        hint: 'Tour',
+        run: () => {
+          const mcpIdx = ONBOARDING_STEPS.findIndex((s) => s.id === 'mcp-agents');
+          tourPreviousView = activeView;
+          goToTourStep(mcpIdx >= 0 ? mcpIdx : 0);
+          tourOpen = true;
         },
       },
       {

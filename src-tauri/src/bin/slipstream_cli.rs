@@ -8,8 +8,9 @@ use std::{
     path::PathBuf,
 };
 
-use slipstream_core::services::{
-    default_ipc_socket_path, send_unix_socket_command, UnixSocketCommand,
+use slipstream_core::{
+    mcp::run_stdio_mcp_server,
+    services::{default_ipc_socket_path, send_unix_socket_command, UnixSocketCommand},
 };
 
 fn write_stdout_line(text: &str) {
@@ -39,7 +40,8 @@ COMMANDS:
   alt-speed                      Toggle Turtle / Alt-Speed bandwidth limiter
   vpn                            Run live kernel IP_BOUND_IF & macOS Tahoe DNS leak check
   stream <id|hash> [iina|vlc]    Launch HTTP 206 byte-range stream in IINA or VLC
-  search <query>                 Search across all 12 built-in free engines + Torznab/Cardigann",
+  search <query>                 Search across all 12 built-in free engines + Torznab/Cardigann
+  mcp                            Run Model Context Protocol (MCP) stdio server over ipc.sock",
     );
 }
 
@@ -78,6 +80,14 @@ async fn main() {
         return;
     }
 
+    if positional[0] == "mcp" {
+        if let Err(e) = run_stdio_mcp_server(sock_path).await {
+            eprintln!("MCP server error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let cmd = match positional[0].as_str() {
         "status" => UnixSocketCommand::Status,
         "list" | "ls" => UnixSocketCommand::List,
@@ -92,6 +102,10 @@ async fn main() {
                 target,
                 sequential: Some(seq),
                 watch_and_purge: Some(purge),
+                paused: None,
+                selected_files: None,
+                save_path: None,
+                category: None,
             }
         }
         "pause" => match positional.get(1).map(|s| s.as_str()) {
@@ -125,6 +139,9 @@ async fn main() {
             UnixSocketCommand::Search {
                 query,
                 category: None,
+                sort_by: None,
+                min_seeders: None,
+                deep: None,
             }
         }
         unknown => {

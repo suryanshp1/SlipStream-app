@@ -843,6 +843,19 @@ pub enum UnixSocketCommand {
         target: String,
         sequential: Option<bool>,
         watch_and_purge: Option<bool>,
+        #[serde(default)]
+        paused: Option<bool>,
+        #[serde(default)]
+        selected_files: Option<Vec<usize>>,
+        #[serde(default)]
+        save_path: Option<String>,
+        #[serde(default)]
+        category: Option<String>,
+    },
+    Preview {
+        target: String,
+        #[serde(default)]
+        save_path: Option<String>,
     },
     Pause {
         target: String,
@@ -862,6 +875,12 @@ pub enum UnixSocketCommand {
         query: String,
         #[serde(default)]
         category: Option<crate::search::SearchCategory>,
+        #[serde(default)]
+        sort_by: Option<String>,
+        #[serde(default)]
+        min_seeders: Option<u32>,
+        #[serde(default)]
+        deep: Option<bool>,
     },
     FocusWindow,
     OpenInput {
@@ -962,6 +981,10 @@ async fn dispatch_unix_command(
             target,
             sequential,
             watch_and_purge,
+            paused,
+            selected_files,
+            save_path,
+            category,
         } => {
             let res = daemon
                 .engine()
@@ -969,10 +992,26 @@ async fn dispatch_unix_command(
                     source_url_or_magnet: Some(target),
                     sequential: sequential.unwrap_or(false),
                     watch_and_purge: watch_and_purge.unwrap_or(false),
+                    paused: paused.unwrap_or(false),
+                    selected_files,
+                    save_path,
+                    category,
                     ..Default::default()
                 })
                 .await
                 .map(|t| serde_json::to_value(t).unwrap_or_default());
+            wrap(res)
+        }
+        UnixSocketCommand::Preview { target, save_path } => {
+            let res = daemon
+                .engine()
+                .preview_intake(&AddRequest {
+                    source_url_or_magnet: Some(target),
+                    save_path,
+                    ..Default::default()
+                })
+                .await
+                .map(|p| serde_json::to_value(p).unwrap_or_default());
             wrap(res)
         }
         UnixSocketCommand::Pause { target } => {
@@ -1007,11 +1046,20 @@ async fn dispatch_unix_command(
             .map(|r| serde_json::to_value(r).unwrap_or_default());
             wrap(res)
         }
-        UnixSocketCommand::Search { query, category } => {
+        UnixSocketCommand::Search {
+            query,
+            category,
+            sort_by,
+            min_seeders,
+            deep,
+        } => {
             let res = daemon
                 .search_structured(crate::search::SearchQueryRequest {
                     query,
                     category: category.unwrap_or_default(),
+                    sort_by,
+                    min_seeders,
+                    deep: deep.unwrap_or(false),
                     ..Default::default()
                 })
                 .await
@@ -1081,5 +1129,65 @@ mod tests {
         );
         // Out of bounds rejected cleanly -> 416 Range Not Satisfiable
         assert_eq!(parse_http_byte_range("bytes=10000-10500", 10_000), None);
+    }
+
+    #[test]
+    fn test_unix_socket_command_legacy_and_extended_deserialization() {
+        // Legacy Add payload without new optional fields must remain compatible
+        let legacy_add: UnixSocketCommand = serde_json::from_str(
+            r#"{"cmd":"add","target":"magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567","sequential":true,"watch_and_purge":false}"#,
+        )
+        .expect("legacy add command should deserialize");
+        match legacy_add {
+            UnixSocketCommand::Add {
+                target,
+                sequential,
+                watch_and_purge,
+                paused,
+                selected_files,
+                save_path,
+                category,
+            } => {
+                assert!(target.starts_with("magnet:?"));
+                assert_eq!(sequential, Some(true));
+                assert_eq!(watch_and_purge, Some(false));
+                assert_eq!(paused, None);
+                assert_eq!(selected_files, None);
+                assert_eq!(save_path, None);
+                assert_eq!(category, None);
+            }
+            other => panic!("expected Add, got {other:?}"),
+        }
+
+        // Legacy Search payload without sort_by / min_seeders / deep
+        let legacy_search: UnixSocketCommand = serde_json::from_str(
+            r#"{"cmd":"search","query":"ubuntu 24.04","category":"software"}"#,
+        )
+        .expect("legacy search command should deserialize");
+        match legacy_search {
+            UnixSocketCommand::Search {
+                query,
+                category,
+                sort_by,
+                min_seeders,
+                deep,
+            } => {
+                assert_eq!(query, "ubuntu 24.04");
+                assert_eq!(category, Some(crate::search::SearchCategory::Software));
+                assert_eq!(sort_by, None);
+                assert_eq!(min_seeders, None);
+                assert_eq!(deep, None);
+            }
+            other => panic!("expected Search, got {other:?}"),
+        }
+
+        // New Preview command round-trip
+        let preview_cmd = UnixSocketCommand::Preview {
+            target: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string(),
+            save_path: Some("/tmp/downloads".to_string()),
+        };
+        let encoded = serde_json::to_string(&preview_cmd).unwrap();
+        let decoded: UnixSocketCommand = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(decoded, UnixSocketCommand::Preview { .. }));
     }
 }

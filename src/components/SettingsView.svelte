@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { HelpCircle, Plus, Save, Trash2 } from 'lucide-svelte';
+  import { Check, Copy, HelpCircle, Plus, Save, Terminal, Trash2 } from 'lucide-svelte';
   import type { AppSettings, NetworkTransparencyReport, TelemetrySnapshot } from '../lib/types';
 
   interface Props {
@@ -25,13 +25,55 @@
   let newRssName = $state('');
   let newRssUrl = $state('');
   let newRssRegex = $state('');
+  let mcpCommandMode = $state<'app' | 'brew'>('app');
+  let mcpCopied = $state(false);
+
+  const MCP_CONFIG_SNIPPETS: Record<'app' | 'brew', string> = {
+    app: `{
+  "mcpServers": {
+    "slipstream": {
+      "command": "/Applications/Slipstream.app/Contents/MacOS/slipstream-cli",
+      "args": ["mcp"]
+    }
+  }
+}`,
+    brew: `{
+  "mcpServers": {
+    "slipstream": {
+      "command": "slipstream",
+      "args": ["mcp"]
+    }
+  }
+}`,
+  };
+
+  const MCP_TOOLS = [
+    { name: 'vpn_status', role: 'Read-only VPN & DNS audit' },
+    { name: 'search_torrents', role: 'VPN-bound multi-engine search' },
+    { name: 'inspect_torrent', role: 'Pre-flight Malware Shield scan' },
+    { name: 'download_torrent', role: 'Paused by default, shield-gated' },
+    { name: 'list_transfers', role: 'Queue & progress inspection' },
+    { name: 'control_transfer', role: 'Pause / resume transfers' },
+  ];
+
+  async function copyMcpConfig() {
+    try {
+      await navigator.clipboard.writeText(MCP_CONFIG_SNIPPETS[mcpCommandMode]);
+      mcpCopied = true;
+      setTimeout(() => {
+        mcpCopied = false;
+      }, 1600);
+    } catch {
+      // Ignore clipboard permission errors
+    }
+  }
 </script>
 
 <section class="page-pane">
   <div class="page-header">
     <div>
       <h2>Preferences</h2>
-      <p class="muted-note">BitTorrent engine, macOS power &amp; thermal guards, *arr API, indexers, and RSS automation.</p>
+      <p class="muted-note">BitTorrent engine, macOS power &amp; thermal guards, *arr API, MCP AI agents, indexers, and RSS automation.</p>
     </div>
     <div class="header-actions">
       <button type="button" class="btn" onclick={onStartTour}>
@@ -292,6 +334,74 @@
         </ul>
       {/if}
     </div>
+
+    <!-- MCP Server (AI Agents) -->
+    <div class="settings-card" data-tour="mcp-integration">
+      <div class="mcp-header">
+        <div class="mcp-title-wrap">
+          <Terminal size={15} strokeWidth={2} />
+          <h3>MCP Server (AI Agents)</h3>
+        </div>
+        <div class="mcp-mode-tabs" role="tablist" aria-label="MCP binary path">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mcpCommandMode === 'app'}
+            class="mcp-mode-tab"
+            class:active={mcpCommandMode === 'app'}
+            onclick={() => (mcpCommandMode = 'app')}
+          >
+            App Bundle
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mcpCommandMode === 'brew'}
+            class="mcp-mode-tab"
+            class:active={mcpCommandMode === 'brew'}
+            onclick={() => (mcpCommandMode = 'brew')}
+          >
+            Homebrew CLI
+          </button>
+        </div>
+      </div>
+
+      <p class="muted-note">
+        Connect Claude Desktop, Cursor, Antigravity, or Zed over <code class="mono">stdio</code>.
+        Slipstream stays headless via <code class="mono">ipc.sock</code> (<code class="mono">0600</code>),
+        enforces VPN Sentinel + Malware Shield, and queues <code class="mono">download_torrent</code> paused by default.
+      </p>
+
+      <div class="mcp-snippet-wrap">
+        <div class="mcp-snippet-bar">
+          <span class="mono">~/Library/Application Support/com.slipstream.app/ipc.sock</span>
+          <button type="button" class="btn btn-sm" onclick={copyMcpConfig}>
+            {#if mcpCopied}
+              <Check size={12} strokeWidth={2.2} />
+              <span>Copied</span>
+            {:else}
+              <Copy size={12} strokeWidth={2} />
+              <span>Copy JSON</span>
+            {/if}
+          </button>
+        </div>
+        <pre class="mcp-code mono">{MCP_CONFIG_SNIPPETS[mcpCommandMode]}</pre>
+      </div>
+
+      <div class="mcp-tools-grid">
+        {#each MCP_TOOLS as tool}
+          <div class="mcp-tool-chip">
+            <code class="mono">{tool.name}</code>
+            <span>{tool.role}</span>
+          </div>
+        {/each}
+      </div>
+
+      <p class="muted-note">
+        Keep Slipstream running (GUI or <code class="mono">slipstream --headless</code>) before invoking tools.
+        Pure executables require explicit <code class="mono">allow_executables: true</code>.
+      </p>
+    </div>
   </div>
 </section>
 
@@ -417,5 +527,106 @@
     font-size: 12px;
     color: var(--text-secondary);
     line-height: 1.45;
+  }
+
+  .mcp-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .mcp-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .mcp-mode-tabs {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: var(--radius-md);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    gap: 2px;
+  }
+
+  .mcp-mode-tab {
+    padding: 4px 9px;
+    border-radius: var(--radius-sm);
+    font-size: 11px;
+    font-weight: 560;
+    color: var(--text-secondary);
+    transition: background 120ms ease, color 120ms ease;
+  }
+
+  .mcp-mode-tab:hover {
+    color: var(--text-primary);
+  }
+
+  .mcp-mode-tab.active {
+    background: var(--bg-panel);
+    color: var(--accent-cyan);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .mcp-snippet-wrap {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-panel-elevated);
+    overflow: hidden;
+  }
+
+  .mcp-snippet-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .mcp-snippet-bar > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mcp-code {
+    margin: 0;
+    padding: 10px 12px;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--text-primary);
+    overflow-x: auto;
+    user-select: text;
+  }
+
+  .mcp-tools-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 6px;
+  }
+
+  .mcp-tool-chip {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .mcp-tool-chip code {
+    font-size: 11px;
+    font-weight: 640;
+    color: var(--accent-cyan);
   }
 </style>
