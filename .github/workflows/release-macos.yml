@@ -21,7 +21,7 @@ jobs:
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           CONF_VERSION=$(node -e "console.log(require('./src-tauri/tauri.conf.json').version)")
           PKG_VERSION=$(node -e "console.log(require('./package.json').version)")
-          CARGO_VERSION=$(python3 -c "import tomllib; print(tomllib.load(open('./src-tauri/Cargo.toml', 'rb'))['package']['version'])")
+          CARGO_VERSION=$(node -e "const pkg=require('fs').readFileSync('./src-tauri/Cargo.toml','utf8').split(/^\[/m).find(s=>s.startsWith('package]'))||''; const m=pkg.match(/^version\s*=\s*\"([^\"]+)\"/m); console.log(m ? m[1] : '')")
           if [[ "$TAG_VERSION" != "$CONF_VERSION" || "$TAG_VERSION" != "$PKG_VERSION" || "$TAG_VERSION" != "$CARGO_VERSION" ]]; then
             echo "Error: Git tag v$TAG_VERSION mismatches manifests (tauri.conf.json=$CONF_VERSION, package.json=$PKG_VERSION, Cargo.toml=$CARGO_VERSION)" >&2
             exit 1
@@ -55,12 +55,16 @@ jobs:
         run: cargo test --workspace
 
       - name: Import Apple Developer ID Certificate & API Key
-        if: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 != '' }}
         env:
           APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
         run: |
+          if [[ -z "${APPLE_CERTIFICATE_P12_BASE64:-}" ]]; then
+            echo "::notice::APPLE_CERTIFICATE_P12_BASE64 not set; skipping Developer ID keychain import."
+            exit 0
+          fi
+
           KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
           KEYCHAIN_PASSWORD="$(openssl rand -hex 16)"
           P12_PATH="$RUNNER_TEMP/cert.p12"
@@ -123,11 +127,16 @@ jobs:
             release/Slipstream_*.dmg.sha256
 
       - name: Update Homebrew Tap Cask
-        if: startsWith(github.ref, 'refs/tags/v') && secrets.HOMEBREW_TAP_TOKEN != ''
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           set -euo pipefail
+          if [[ -z "${HOMEBREW_TAP_TOKEN:-}" ]]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN not set; skipping Homebrew tap update."
+            exit 0
+          fi
+
           SHA256=$(awk '{print $1}' "release/Slipstream_${VERSION}_aarch64.dmg.sha256")
           if [[ ! "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
             echo "Error: Invalid SHA-256 '$SHA256' in release/Slipstream_${VERSION}_aarch64.dmg.sha256" >&2
@@ -135,7 +144,7 @@ jobs:
           fi
 
           TAP_DIR="$RUNNER_TEMP/homebrew-tap"
-          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/suryanshp1/homebrew-tap.git" "$TAP_DIR"
+          GIT_TERMINAL_PROMPT=0 git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/suryanshp1/homebrew-tap.git" "$TAP_DIR"
           mkdir -p "$TAP_DIR/Casks"
           cp packaging/homebrew/slipstream.rb "$TAP_DIR/Casks/slipstream.rb"
           sed -i '' -E "s/^([[:space:]]*version \")[^\"]+(\")/\1${VERSION}\2/" "$TAP_DIR/Casks/slipstream.rb"
@@ -155,10 +164,15 @@ jobs:
           fi
 
       - name: Trigger SlipStream-web Rebuild
-        if: startsWith(github.ref, 'refs/tags/v') && secrets.WEB_DISPATCH_TOKEN != ''
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           WEB_DISPATCH_TOKEN: ${{ secrets.WEB_DISPATCH_TOKEN }}
         run: |
+          if [[ -z "${WEB_DISPATCH_TOKEN:-}" ]]; then
+            echo "::notice::WEB_DISPATCH_TOKEN not set; skipping SlipStream-web dispatch."
+            exit 0
+          fi
+
           curl -fsSL -X POST \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${WEB_DISPATCH_TOKEN}" \
