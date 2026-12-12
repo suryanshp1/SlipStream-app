@@ -162,6 +162,10 @@ if [[ "$SKIP_BUILD" == false ]]; then
     -u APPLE_API_KEY_PATH \
     -u APPLE_API_ISSUER \
     -u APPLE_API_KEY_ID \
+    -u APPLE_ID \
+    -u APPLE_PASSWORD \
+    -u APPLE_TEAM_ID \
+    -u APPLE_DEVELOPMENT_TEAM \
     npx tauri "${TAURI_ARGS[@]}"
 
   if [[ "$SKIP_CLI" == false && "$TARGET" != "universal-apple-darwin" ]]; then
