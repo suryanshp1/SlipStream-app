@@ -197,3 +197,15 @@ export function matchesSearchRefineDsl(
 
   return true;
 }
+
+/**
+ * Extracts `id` and `name` metadata from a Cardigann YAML string for display in UI lists and chips.
+ */
+export function extractCardigannMeta(yaml: string, index: number): { id: string; name: string } {
+  const idMatch = yaml.match(/^\s*id:\s*["']?([^"'\r\n#]+)["']?/m);
+  const nameMatch = yaml.match(/^\s*name:\s*["']?([^"'\r\n#]+)["']?/m);
+  return {
+    id: idMatch?.[1]?.trim() || `cardigann_${index + 1}`,
+    name: nameMatch?.[1]?.trim() || `Cardigann #${index + 1}`,
+  };
+}

@@ -243,7 +243,7 @@
   let enabledSearchEngineCount = $derived.by(() => {
     const builtinCount = settings?.builtin_providers
       ? settings.builtin_providers.filter((p) => p.enabled).length
-      : 12;
+      : 15;
     const customCount =
       (settings?.torznab_indexers?.filter((i) => i.enabled).length ?? 0) +
       (settings?.cardigann_yamls?.length ?? 0);
@@ -617,11 +617,32 @@
     }
   }
 
+  async function toggleTorznabIndexer(indexerId: string) {
+    if (!settings) return;
+    settings.torznab_indexers = settings.torznab_indexers.map((idx) =>
+      idx.id === indexerId ? { ...idx, enabled: !idx.enabled } : idx
+    );
+    try {
+      settings = await invoke<AppSettings>('save_settings', { settings });
+    } catch (e) {
+      notify(`Torznab toggle error: ${e}`);
+    }
+  }
+
   function handleEngineChipClick(providerId: string, providerName: string, forceToggle: boolean) {
+    const isBuiltin = settings?.builtin_providers?.some((p) => p.id === providerId) ?? false;
+    const isTorznab = settings?.torznab_indexers?.some((i) => i.id === providerId) ?? false;
     if (forceToggle || searchResults.length === 0) {
-      if (searchSourceFilter === providerId) searchSourceFilter = null;
-      void toggleBuiltinProvider(providerId);
-      return;
+      if (isBuiltin) {
+        if (searchSourceFilter === providerId) searchSourceFilter = null;
+        void toggleBuiltinProvider(providerId);
+        return;
+      }
+      if (isTorznab) {
+        if (searchSourceFilter === providerId) searchSourceFilter = null;
+        void toggleTorznabIndexer(providerId);
+        return;
+      }
     }
     const shortName = providerName.replace(' Meta-Index', '').toLowerCase();
     const nextFilter =
@@ -1078,6 +1099,7 @@
         {transparency}
         onSave={persistSettings}
         onStartTour={startTour}
+        onNotify={notify}
       />
     {/if}
   </main>

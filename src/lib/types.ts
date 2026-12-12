@@ -319,6 +319,13 @@ export type SearchStreamEvent =
       response: SearchResponse;
     };
 
+export interface CardigannSummary {
+  id: string;
+  name: string;
+  description: string | null;
+  links: string[];
+}
+
 export interface NetworkTransparencyReport {
   analytics_or_telemetry_endpoints: string[];
   ad_networks_or_paywalls: string[];

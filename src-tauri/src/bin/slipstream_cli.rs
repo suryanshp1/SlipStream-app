@@ -40,7 +40,7 @@ COMMANDS:
   alt-speed                      Toggle Turtle / Alt-Speed bandwidth limiter
   vpn                            Run live kernel IP_BOUND_IF & macOS Tahoe DNS leak check
   stream <id|hash> [iina|vlc]    Launch HTTP 206 byte-range stream in IINA or VLC
-  search <query>                 Search across all 12 built-in free engines + Torznab/Cardigann
+  search <query>                 Search across all 15 built-in free engines + Torznab/Cardigann
   mcp                            Run Model Context Protocol (MCP) stdio server over ipc.sock",
     );
 }

@@ -28,7 +28,8 @@ use parking_lot::RwLock;
 use slipstream_core::{
     normalize_open_target,
     search::{
-        SearchCategory, SearchQueryRequest, SearchResponse, SearchResultItem, SearchStreamEvent,
+        parse_cardigann_definition_summary, CardigannSummary, SearchCategory, SearchQueryRequest,
+        SearchResponse, SearchResultItem, SearchStreamEvent, TorznabIndexerConfig,
     },
     services::{
         default_ipc_socket_path, launch_external_media_player, StreamLaunchResult, UnixSocketCommand,
@@ -538,6 +539,23 @@ async fn browse_trending(
 }
 
 #[tauri::command]
+async fn test_torznab_indexer(
+    state: State<'_, AppState>,
+    indexer: TorznabIndexerConfig,
+) -> Result<String, String> {
+    state
+        .daemon
+        .test_torznab_indexer(&indexer)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn validate_cardigann_yaml(yaml: String) -> Result<CardigannSummary, String> {
+    parse_cardigann_definition_summary(&yaml).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn take_pending_opens(state: State<'_, AppState>) -> Vec<String> {
     std::mem::take(&mut *state.pending_opens.write())
 }
@@ -666,6 +684,8 @@ pub fn run() {
             search_torrents,
             search_torrents_stream,
             browse_trending,
+            test_torznab_indexer,
+            validate_cardigann_yaml,
             get_network_transparency,
         ])
         .build(tauri::generate_context!())

@@ -1,6 +1,14 @@
 <script lang="ts">
-  import { Check, Copy, HelpCircle, Plus, Save, Terminal, Trash2 } from 'lucide-svelte';
-  import type { AppSettings, NetworkTransparencyReport, TelemetrySnapshot } from '../lib/types';
+  import { invoke } from '@tauri-apps/api/core';
+  import { Activity, Check, Copy, FileUp, HelpCircle, Plus, Save, Terminal, Trash2 } from 'lucide-svelte';
+  import type {
+    AppSettings,
+    CardigannSummary,
+    NetworkTransparencyReport,
+    TelemetrySnapshot,
+    TorznabIndexerConfig,
+  } from '../lib/types';
+  import { extractCardigannMeta } from '../lib/format';
 
   interface Props {
     settings: AppSettings;
@@ -8,6 +16,7 @@
     transparency: NetworkTransparencyReport | null;
     onSave: () => void;
     onStartTour: () => void;
+    onNotify?: (msg: string) => void;
   }
 
   let {
@@ -16,17 +25,70 @@
     transparency,
     onSave,
     onStartTour,
+    onNotify,
   }: Props = $props();
 
   let newIndexerName = $state('');
   let newIndexerUrl = $state('');
   let newIndexerKey = $state('');
+  let testingIndexerId = $state<string | null>(null);
+  let indexerTestFeedback = $state<Record<string, { ok: boolean; text: string }>>({});
   let newCardigannYaml = $state('');
+  let cardigannError = $state<string | null>(null);
+  let cardigannFileInputEl: HTMLInputElement | null = $state(null);
   let newRssName = $state('');
   let newRssUrl = $state('');
   let newRssRegex = $state('');
   let mcpCommandMode = $state<'app' | 'brew'>('app');
   let mcpCopied = $state(false);
+
+  const TORZNAB_PRESETS: { label: string; name: string; base_url: string }[] = [
+    { label: 'Bitmagnet (Local DHT)', name: 'Bitmagnet DHT', base_url: 'http://127.0.0.1:3333/torznab' },
+    { label: 'Prowlarr', name: 'Prowlarr', base_url: 'http://127.0.0.1:9696/1/api' },
+    {
+      label: 'Jackett',
+      name: 'Jackett',
+      base_url: 'http://127.0.0.1:9117/api/v2.0/indexers/all/results/torznab',
+    },
+  ];
+
+  async function runTorznabTest(idx: TorznabIndexerConfig) {
+    testingIndexerId = idx.id;
+    try {
+      const msg = await invoke<string>('test_torznab_indexer', { indexer: idx });
+      indexerTestFeedback = { ...indexerTestFeedback, [idx.id]: { ok: true, text: msg } };
+      onNotify?.(msg);
+    } catch (e) {
+      const text = String(e);
+      indexerTestFeedback = { ...indexerTestFeedback, [idx.id]: { ok: false, text } };
+      onNotify?.(`Indexer test failed: ${text}`);
+    } finally {
+      testingIndexerId = null;
+    }
+  }
+
+  async function addValidatedCardigannYaml(rawYaml: string) {
+    const trimmed = rawYaml.trim();
+    if (!trimmed) return;
+    cardigannError = null;
+    try {
+      const summary = await invoke<CardigannSummary>('validate_cardigann_yaml', { yaml: trimmed });
+      settings.cardigann_yamls.push(trimmed);
+      newCardigannYaml = '';
+      onNotify?.(`Added Cardigann indexer: ${summary.name}`);
+    } catch (e) {
+      cardigannError = String(e);
+    }
+  }
+
+  async function handleCardigannFilePick(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    const text = await file.text();
+    await addValidatedCardigannYaml(text);
+  }
 
   const MCP_CONFIG_SNIPPETS: Record<'app' | 'brew', string> = {
     app: `{
@@ -227,21 +289,54 @@
       </div>
 
       <hr class="sep" />
-      <h4>Custom Torznab Endpoints (Prowlarr / Jackett)</h4>
+      <h4>Custom Torznab Endpoints (Prowlarr / Jackett / Bitmagnet)</h4>
+      <div class="preset-row">
+        <span class="preset-label mono">QUICK FILL</span>
+        {#each TORZNAB_PRESETS as preset}
+          <button
+            type="button"
+            class="btn btn-sm"
+            onclick={() => {
+              newIndexerName = preset.name;
+              newIndexerUrl = preset.base_url;
+            }}
+          >
+            {preset.label}
+          </button>
+        {/each}
+      </div>
       {#each settings.torznab_indexers as idx, i}
         <div class="mini-item mono">
-          <span class="mini-text">{idx.name} — {idx.base_url}</span>
+          <label class="toggle-inline" style="flex: 1; min-width: 0;">
+            <input type="checkbox" bind:checked={idx.enabled} />
+            <span class="mini-text">{idx.name} — {idx.base_url}</span>
+          </label>
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={testingIndexerId === idx.id}
+            title="Verify Torznab ?t=caps connectivity over active VPN route"
+            onclick={() => runTorznabTest(idx)}
+          >
+            <Activity size={12} />
+            <span>{testingIndexerId === idx.id ? 'Testing…' : 'Test'}</span>
+          </button>
           <button class="btn btn-icon btn-sm btn-danger" title="Remove" onclick={() => settings.torznab_indexers.splice(i, 1)}>
             <Trash2 size={12} />
           </button>
         </div>
+        {#if indexerTestFeedback[idx.id]}
+          <p class="test-status mono" class:ok={indexerTestFeedback[idx.id].ok} class:err={!indexerTestFeedback[idx.id].ok}>
+            {indexerTestFeedback[idx.id].text}
+          </p>
+        {/if}
       {/each}
       <div class="two-col">
-        <input class="input-field" placeholder="Name (e.g. Prowlarr)" bind:value={newIndexerName} />
-        <input class="input-field mono" placeholder="http://127.0.0.1:9696/1/api" bind:value={newIndexerUrl} />
+        <input class="input-field" placeholder="Name (e.g. Bitmagnet DHT)" bind:value={newIndexerName} />
+        <input class="input-field mono" placeholder="http://127.0.0.1:3333/torznab" bind:value={newIndexerUrl} />
       </div>
       <div class="two-col">
-        <input class="input-field mono" placeholder="Torznab API Key" bind:value={newIndexerKey} />
+        <input class="input-field mono" placeholder="Torznab API Key (optional for Bitmagnet)" bind:value={newIndexerKey} />
         <button
           class="btn"
           onclick={() => {
@@ -267,19 +362,49 @@
 
       <hr class="sep" />
       <h4>Cardigann v11/v12 YAML ({settings.cardigann_yamls.length} loaded)</h4>
+      {#each settings.cardigann_yamls as yaml, i}
+        {@const meta = extractCardigannMeta(yaml, i)}
+        <div class="mini-item mono">
+          <span class="mini-text">{meta.name} ({meta.id})</span>
+          <button
+            type="button"
+            class="btn btn-icon btn-sm btn-danger"
+            title="Remove Cardigann YAML"
+            onclick={() => settings.cardigann_yamls.splice(i, 1)}
+          >
+            <Trash2 size={12} />
+          </button>
+        </div>
+      {/each}
       <textarea class="input-field mono" rows="3" placeholder="Paste custom Cardigann YAML definition…" bind:value={newCardigannYaml}></textarea>
-      <button
-        class="btn btn-sm"
-        style="align-self: flex-start;"
-        onclick={() => {
-          if (!newCardigannYaml.trim()) return;
-          settings.cardigann_yamls.push(newCardigannYaml.trim());
-          newCardigannYaml = '';
-        }}
-      >
-        <Plus size={13} />
-        <span>Add Cardigann YAML</span>
-      </button>
+      {#if cardigannError}
+        <p class="test-status err mono">{cardigannError}</p>
+      {/if}
+      <div class="btn-row">
+        <button
+          type="button"
+          class="btn btn-sm"
+          onclick={() => addValidatedCardigannYaml(newCardigannYaml)}
+        >
+          <Plus size={13} />
+          <span>Validate &amp; Add YAML</span>
+        </button>
+        <input
+          bind:this={cardigannFileInputEl}
+          type="file"
+          accept=".yml,.yaml,text/yaml"
+          style="display: none;"
+          onchange={handleCardigannFilePick}
+        />
+        <button
+          type="button"
+          class="btn btn-sm"
+          onclick={() => cardigannFileInputEl?.click()}
+        >
+          <FileUp size={13} />
+          <span>Import .yml File</span>
+        </button>
+      </div>
     </div>
 
     <!-- RSS & Network Transparency -->
@@ -517,6 +642,37 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .preset-row,
+  .btn-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .preset-label {
+    font-size: 10px;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+    margin-right: 2px;
+  }
+
+  .test-status {
+    font-size: 11px;
+    line-height: 1.35;
+    padding: 4px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-subtle);
+  }
+
+  .test-status.ok {
+    color: var(--accent-emerald);
+  }
+
+  .test-status.err {
+    color: var(--accent-crimson);
   }
 
   .transparency-list {

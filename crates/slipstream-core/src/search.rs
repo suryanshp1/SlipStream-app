@@ -1,9 +1,10 @@
 //! Zero-Python Native Meta-Search Engine (TorrDroid-style Built-In Public Providers + Torznab + Cardigann YAML).
 //!
-//! - 12 free, keyless public providers enabled out-of-the-box: general (`knaben` — itself a
-//!   meta-index over 1337x/TPB/TorrentGalaxy/RuTracker/etc. — `bitsearch`, `torrents_csv`, `apibay`,
-//!   `archive_org`), anime / East-Asian (`nyaa`, `subsplease`, `tokyotosho`, `dmhy`, `acg_rip`,
-//!   `mikan`) and games (`fitgirl`). Category-aware routing skips providers that cannot match.
+//! - 15 free, keyless public providers enabled out-of-the-box: general (`knaben`, `bitsearch`,
+//!   `torrents_csv`, `apibay`, `archive_org`), legal open-access / FOSS / academic (`academic_torrents`,
+//!   `fosstorrents`, `linuxtracker`), anime / East-Asian (`nyaa`, `subsplease`, `tokyotosho`,
+//!   `dmhy`, `acg_rip`, `mikan`) and games (`fitgirl`, plus FOSS games via `fosstorrents`).
+//!   Category-aware routing skips providers that cannot match.
 //! - Recall maximizers: multi-page **Deep Search**, punctuation-folded query variants with adaptive
 //!   zero-hit fallback, BEP-9 base32 BTIH decoding (32-char hashes are no longer dropped),
 //!   direct magnet / info-hash lookups, and one transient-failure retry per request.
@@ -25,7 +26,7 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::{DateTime, NaiveDateTime};
+use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use quick_xml::{events::Event, Reader};
@@ -74,6 +75,9 @@ const BUILTIN_PROVIDER_CATALOG: &[(&str, &str)] = &[
     ("apibay", "ApiBay"),
     ("nyaa", "Nyaa"),
     ("archive_org", "Internet Archive"),
+    ("academic_torrents", "Academic Torrents"),
+    ("fosstorrents", "FOSS Torrents"),
+    ("linuxtracker", "LinuxTracker"),
     ("subsplease", "SubsPlease"),
     ("tokyotosho", "Tokyo Toshokan"),
     ("dmhy", "DMHY"),
@@ -117,6 +121,9 @@ pub fn provider_supports_category(provider_id: &str, category: SearchCategory) -
         "subsplease" | "dmhy" | "acg_rip" | "mikan" => matches!(category, All | Anime | Video),
         "tokyotosho" => matches!(category, All | Anime | Video | Audio | Books),
         "fitgirl" => matches!(category, All | Games | Software),
+        "academic_torrents" => matches!(category, All | Books | Video | Software),
+        "fosstorrents" => matches!(category, All | Games | Software),
+        "linuxtracker" => matches!(category, All | Software),
         _ => true,
     }
 }
@@ -194,11 +201,20 @@ pub struct TorznabIndexerConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CardigannSummary {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub links: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CardigannYamlDefinition {
     pub id: String,
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
     pub links: Vec<String>,
     pub search: CardigannSearchBlock,
 }
@@ -209,13 +225,72 @@ pub struct CardigannSearchBlock {
     pub paths: Vec<CardigannPath>,
     #[serde(default)]
     pub inputs: HashMap<String, String>,
-    pub rows: CardigannRowSelector,
+    #[serde(default)]
+    pub headers: HashMap<String, serde_yaml::Value>,
+    #[serde(default)]
+    pub rows: Option<CardigannRowSelector>,
+    #[serde(default)]
     pub fields: HashMap<String, CardigannFieldSelector>,
+    #[serde(default)]
+    pub response: Option<CardigannResponseBlock>,
+    #[serde(default)]
+    pub selectors: Option<CardigannSelectorsBlock>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CardigannResponseBlock {
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    #[serde(rename = "noResultsMessage", default)]
+    pub no_results_message: Option<String>,
+    #[serde(default)]
+    pub rows: Option<CardigannRowSelector>,
+    #[serde(default)]
+    pub fields: HashMap<String, CardigannFieldSelector>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CardigannSelectorsBlock {
+    #[serde(default)]
+    pub rows: Option<CardigannRowSelector>,
+    #[serde(default)]
+    pub fields: HashMap<String, CardigannFieldSelector>,
+}
+
+impl CardigannSearchBlock {
+    fn effective_rows(&self) -> Option<&CardigannRowSelector> {
+        self.rows
+            .as_ref()
+            .or_else(|| self.response.as_ref().and_then(|r| r.rows.as_ref()))
+            .or_else(|| self.selectors.as_ref().and_then(|s| s.rows.as_ref()))
+    }
+
+    fn effective_fields(&self) -> &HashMap<String, CardigannFieldSelector> {
+        if !self.fields.is_empty() {
+            &self.fields
+        } else if let Some(ref resp) = self.response {
+            if !resp.fields.is_empty() {
+                return &resp.fields;
+            }
+            if let Some(ref sel) = self.selectors {
+                return &sel.fields;
+            }
+            &resp.fields
+        } else if let Some(ref sel) = self.selectors {
+            &sel.fields
+        } else {
+            &self.fields
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CardigannPath {
     pub path: String,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub inputs: HashMap<String, String>,
     #[serde(default)]
     pub response: Option<CardigannResponseType>,
 }
@@ -229,6 +304,10 @@ pub struct CardigannResponseType {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CardigannRowSelector {
     pub selector: String,
+    #[serde(default)]
+    pub after: Option<usize>,
+    #[serde(default)]
+    pub filters: Vec<CardigannFilter>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,12 +382,30 @@ struct CircuitState {
     last_error: Option<String>,
 }
 
-/// Reusable connection-pooled HTTP client cache + per-provider circuit breaker.
+#[derive(Debug, Clone)]
+pub struct CatalogEntry {
+    pub item: SearchResultItem,
+    pub folded_title: String,
+    pub folded_desc: String,
+    pub is_game: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CachedCatalogState {
+    fetched_at: Instant,
+    ttl: Duration,
+    etag: Option<String>,
+    entries: std::sync::Arc<Vec<CatalogEntry>>,
+}
+
+/// Reusable connection-pooled HTTP client cache + per-provider circuit breaker + catalog cache.
 /// Eliminates cold DNS/TCP/TLS handshakes across searches while respecting VPN Sentinel binding.
 #[derive(Default)]
 pub struct SearchHttpPool {
     clients: RwLock<Vec<(HttpPoolKey, reqwest::Client)>>,
     breakers: DashMap<String, CircuitState>,
+    catalogs: DashMap<String, CachedCatalogState>,
+    catalog_locks: DashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
 }
 
 impl SearchHttpPool {
@@ -398,6 +495,77 @@ impl SearchHttpPool {
 
     pub fn clear_clients(&self) {
         self.clients.write().clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn get_or_fetch_catalog<F>(
+        &self,
+        catalog_id: &str,
+        client: &reqwest::Client,
+        url: &str,
+        label: &str,
+        ttl: Duration,
+        max_bytes: usize,
+        parse: F,
+    ) -> Result<std::sync::Arc<Vec<CatalogEntry>>>
+    where
+        F: FnOnce(&str) -> Result<Vec<CatalogEntry>>,
+    {
+        if let Some(entry) = self.catalogs.get(catalog_id) {
+            if entry.fetched_at.elapsed() < entry.ttl {
+                return Ok(entry.entries.clone());
+            }
+        }
+
+        let lock = self
+            .catalog_locks
+            .entry(catalog_id.to_string())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _guard = lock.lock().await;
+
+        let prev_etag = if let Some(entry) = self.catalogs.get(catalog_id) {
+            if entry.fetched_at.elapsed() < entry.ttl {
+                return Ok(entry.entries.clone());
+            }
+            entry.etag.clone()
+        } else {
+            None
+        };
+
+        let mut rb = client.get(url);
+        if let Some(ref etag) = prev_etag {
+            rb = rb.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+
+        match fetch_text_with_options(rb, label, max_bytes, prev_etag.is_some()).await {
+            Ok(FetchOutcome::NotModified) => {
+                if let Some(mut entry) = self.catalogs.get_mut(catalog_id) {
+                    entry.fetched_at = Instant::now();
+                    return Ok(entry.entries.clone());
+                }
+                bail!("{label}: unexpected 304 Not Modified without cached catalog")
+            }
+            Ok(FetchOutcome::Body { body, etag }) => {
+                let parsed = std::sync::Arc::new(parse(&body)?);
+                self.catalogs.insert(
+                    catalog_id.to_string(),
+                    CachedCatalogState {
+                        fetched_at: Instant::now(),
+                        ttl,
+                        etag,
+                        entries: parsed.clone(),
+                    },
+                );
+                Ok(parsed)
+            }
+            Err(e) => {
+                if let Some(entry) = self.catalogs.get(catalog_id) {
+                    return Ok(entry.entries.clone());
+                }
+                Err(e)
+            }
+        }
     }
 }
 
@@ -736,10 +904,19 @@ pub fn best_match_score(item: &SearchResultItem) -> f64 {
 }
 
 const MAX_SEARCH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CATALOG_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 
-/// Sends a request and returns the body (capped at 4 MiB), retrying once (after 350 ms) on
-/// connect/timeout errors, HTTP 429, and 5xx. Anti-bot interstitials fail fast without retry.
-async fn fetch_text(rb: reqwest::RequestBuilder, label: &str) -> Result<String> {
+enum FetchOutcome {
+    Body { body: String, etag: Option<String> },
+    NotModified,
+}
+
+async fn fetch_text_with_options(
+    rb: reqwest::RequestBuilder,
+    label: &str,
+    max_bytes: usize,
+    allow_not_modified: bool,
+) -> Result<FetchOutcome> {
     let mut attempt = 0u8;
     loop {
         let req = rb
@@ -748,22 +925,33 @@ async fn fetch_text(rb: reqwest::RequestBuilder, label: &str) -> Result<String> 
         let retryable = match req.send().await {
             Ok(resp) => {
                 let st = resp.status();
+                if allow_not_modified && st == reqwest::StatusCode::NOT_MODIFIED {
+                    return Ok(FetchOutcome::NotModified);
+                }
                 if st.is_success() {
                     if resp
                         .content_length()
-                        .is_some_and(|len| len as usize > MAX_SEARCH_RESPONSE_BYTES)
+                        .is_some_and(|len| len as usize > max_bytes)
                     {
-                        bail!("{label}: response exceeds 4 MiB safety cap");
+                        bail!("{label}: response exceeds {} MiB safety cap", max_bytes / (1024 * 1024));
                     }
+                    let etag = resp
+                        .headers()
+                        .get(reqwest::header::ETAG)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
                     let bytes = resp.bytes().await?;
-                    if bytes.len() > MAX_SEARCH_RESPONSE_BYTES {
-                        bail!("{label}: response exceeds 4 MiB safety cap");
+                    if bytes.len() > max_bytes {
+                        bail!("{label}: response exceeds {} MiB safety cap", max_bytes / (1024 * 1024));
                     }
                     let body = String::from_utf8_lossy(&bytes).into_owned();
-                    if body.contains("<title>Just a moment...</title>") || body.contains("cf-chl-") {
+                    if body.contains("<title>Just a moment...</title>")
+                        || body.contains("<title>Attention Required! | Cloudflare</title>")
+                        || body.contains("cf-chl-")
+                    {
                         bail!("{label} is behind an anti-bot challenge (unreachable from this network)");
                     }
-                    return Ok(body);
+                    return Ok(FetchOutcome::Body { body, etag });
                 }
                 if st.as_u16() == 429 || st.is_server_error() {
                     anyhow!("{label} HTTP {st}")
@@ -779,6 +967,15 @@ async fn fetch_text(rb: reqwest::RequestBuilder, label: &str) -> Result<String> 
         }
         attempt += 1;
         tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+}
+
+/// Sends a request and returns the body (capped at 4 MiB), retrying once (after 350 ms) on
+/// connect/timeout errors, HTTP 429, and 5xx. Anti-bot interstitials fail fast without retry.
+async fn fetch_text(rb: reqwest::RequestBuilder, label: &str) -> Result<String> {
+    match fetch_text_with_options(rb, label, MAX_SEARCH_RESPONSE_BYTES, false).await? {
+        FetchOutcome::Body { body, .. } => Ok(body),
+        FetchOutcome::NotModified => bail!("{label}: unexpected 304 Not Modified"),
     }
 }
 
@@ -1582,7 +1779,7 @@ pub async fn query_archive_org(
         SearchCategory::Video | SearchCategory::Anime => " AND mediatype:movies",
         SearchCategory::Audio => " AND (mediatype:audio OR mediatype:etree)",
         SearchCategory::Software | SearchCategory::Games => " AND mediatype:software",
-        SearchCategory::Books => " AND mediatype:texts",
+        SearchCategory::Books => " AND (mediatype:texts OR collection:librivoxaudio)",
         SearchCategory::All => "",
     };
     // Folding strips Lucene metacharacters (`:` `"` `(` `-` ...) that would break the query.
@@ -1592,28 +1789,76 @@ pub async fn query_archive_org(
     }
     let q_expr = format!("({}) AND format:\"Archive BitTorrent\"{}", safe_query, media_clause);
 
-    let mut url = url::Url::parse("https://archive.org/advancedsearch.php")?;
-    {
-        let mut qp = url.query_pairs_mut();
-        qp.append_pair("q", &q_expr);
-        for field in [
-            "identifier",
-            "title",
-            "btih",
-            "item_size",
-            "mediatype",
-            "publicdate",
-            "downloads",
-        ] {
-            qp.append_pair("fl[]", field);
-        }
-        qp.append_pair("sort[]", "downloads desc");
-        qp.append_pair("rows", &plan.cap.min(if plan.deep { 200 } else { 60 }).to_string());
-        qp.append_pair("output", "json");
-    }
+    let fetches: Vec<(Option<&'static str>, usize, usize)> = if plan.deep {
+        vec![
+            (None, 1, plan.cap.min(100)),
+            (None, 2, plan.cap.min(100)),
+            (Some("downloads desc"), 1, plan.cap.min(100)),
+        ]
+    } else {
+        vec![(None, 1, plan.cap.min(60))]
+    };
 
-    let body = fetch_text(client.get(url), "Archive.org").await?;
-    parse_archive_org_json(&body)
+    let mut set_results = futures::future::join_all(fetches.into_iter().map(|(sort, page, rows)| {
+        let mut url = url::Url::parse("https://archive.org/advancedsearch.php").expect("static url");
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("q", &q_expr);
+            for field in [
+                "identifier",
+                "title",
+                "btih",
+                "item_size",
+                "mediatype",
+                "publicdate",
+                "downloads",
+            ] {
+                qp.append_pair("fl[]", field);
+            }
+            if let Some(s) = sort {
+                qp.append_pair("sort[]", s);
+            }
+            if page > 1 {
+                qp.append_pair("page", &page.to_string());
+            }
+            qp.append_pair("rows", &rows.to_string());
+            qp.append_pair("output", "json");
+        }
+        let rb = client.get(url);
+        async move { parse_archive_org_json(&fetch_text(rb, "Archive.org").await?) }
+    }))
+    .await;
+
+    let mut out = Vec::new();
+    let mut seen_urls = HashSet::new();
+    let mut first_err = None;
+    let mut any_ok = false;
+    for res in set_results.drain(..) {
+        match res {
+            Ok(batch) => {
+                any_ok = true;
+                for item in batch {
+                    let key = item
+                        .info_hash
+                        .clone()
+                        .unwrap_or_else(|| item.download_url.clone());
+                    if seen_urls.insert(key) {
+                        out.push(item);
+                    }
+                }
+            }
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    if !any_ok {
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+    }
+    out.truncate(plan.cap);
+    Ok(out)
 }
 
 // ============================================================================
@@ -2400,6 +2645,652 @@ pub async fn query_fitgirl(
 }
 
 // ============================================================================
+// Legal Open-Access, Academic & FOSS Built-In Providers
+// ============================================================================
+
+const FOSS_GAME_SLUGS_FALLBACK: &[&str] = &[
+    "0ad",
+    "bzflag",
+    "destination-sol",
+    "endless-sky",
+    "flightgear",
+    "freeciv",
+    "freecol",
+    "gdevelop",
+    "godot",
+    "luanti",
+    "minetest",
+    "openrct2",
+    "openttd",
+    "phaser",
+    "pioneer",
+    "simutrans",
+    "speed-dreams",
+    "stigma",
+    "supertux",
+    "supertuxkart",
+    "teeworlds",
+    "terasology",
+    "unvanquished",
+    "urbanterror",
+    "warzone2100",
+    "wesnoth",
+    "xonotic",
+];
+
+fn parse_academic_torrents_catalog(xml: &str) -> Result<Vec<CatalogEntry>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut entries = Vec::new();
+    let mut in_item = false;
+    let mut current_tag = String::new();
+
+    let mut title = String::new();
+    let mut category: Option<String> = None;
+    let mut info_hash: Option<String> = None;
+    let mut link = String::new();
+    let mut guid = String::new();
+    let mut description = String::new();
+    let mut size_bytes: u64 = 0;
+
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if local == "item" {
+                    in_item = true;
+                    title.clear();
+                    category = None;
+                    info_hash = None;
+                    link.clear();
+                    guid.clear();
+                    description.clear();
+                    size_bytes = 0;
+                } else if in_item {
+                    current_tag = local;
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if in_item {
+                    let raw = String::from_utf8_lossy(&t);
+                    let val = unescape_xml_entities(&raw);
+                    match current_tag.as_str() {
+                        "title" if title.is_empty() => title = val,
+                        "category" if category.is_none() => category = Some(val),
+                        "infohash" if info_hash.is_none() => info_hash = Some(val),
+                        "link" if link.is_empty() => link = val,
+                        "guid" if guid.is_empty() => guid = val,
+                        "description" => description.push_str(&val),
+                        "size" if size_bytes == 0 => size_bytes = val.trim().parse().unwrap_or(0),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::CData(c)) => {
+                if in_item {
+                    let val = String::from_utf8_lossy(&c).into_owned();
+                    match current_tag.as_str() {
+                        "title" if title.is_empty() => title = val,
+                        "description" => description.push_str(&val),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if local == "item" && in_item {
+                    in_item = false;
+                    let norm_ih = normalize_btih(info_hash.as_deref(), None);
+                    if !title.is_empty() {
+                        if let Some(ih) = norm_ih {
+                            let boosted = build_boosted_magnet(&ih, &title, None);
+                            let details = if !link.is_empty() {
+                                Some(link.clone())
+                            } else if !guid.is_empty() {
+                                Some(guid.clone())
+                            } else {
+                                Some(format!("https://academictorrents.com/details/{ih}"))
+                            };
+                            let folded_title = fold_search_text(&title);
+                            let folded_desc = fold_search_text(&description);
+                            let item = finalize_item(SearchResultItem {
+                                indexer_id: "academic_torrents".to_string(),
+                                indexer_name: "Academic Torrents".to_string(),
+                                title: title.clone(),
+                                download_url: boosted.clone(),
+                                magnet_url: Some(boosted),
+                                info_hash: Some(ih),
+                                size_bytes,
+                                category: category.take(),
+                                details_url: details,
+                                verified: true,
+                                swarm_stats_unknown: true,
+                                ..Default::default()
+                            });
+                            entries.push(CatalogEntry {
+                                item,
+                                folded_title,
+                                folded_desc,
+                                is_game: false,
+                            });
+                        }
+                    }
+                }
+                current_tag.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("Academic Torrents XML parse error: {}", e),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(entries)
+}
+
+pub fn parse_academic_torrents_xml(xml: &str) -> Result<Vec<SearchResultItem>> {
+    Ok(parse_academic_torrents_catalog(xml)?
+        .into_iter()
+        .map(|e| e.item)
+        .collect())
+}
+
+fn search_catalog_entries<F>(
+    entries: &[CatalogEntry],
+    query: &str,
+    cap: usize,
+    category_match: F,
+) -> Vec<SearchResultItem>
+where
+    F: Fn(&CatalogEntry) -> bool,
+{
+    let direct_btih = detect_direct_btih(query);
+    let q_folded = fold_search_text(query);
+    let q_tokens: Vec<&str> = q_folded
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .collect();
+    if direct_btih.is_none() && q_tokens.is_empty() {
+        return Vec::new();
+    }
+
+    let mut scored: Vec<(u16, SearchResultItem)> = Vec::new();
+    for entry in entries {
+        if !category_match(entry) {
+            continue;
+        }
+        if let Some(ref ih) = direct_btih {
+            if entry.item.info_hash.as_deref() == Some(ih.as_str()) {
+                let mut item = entry.item.clone();
+                item.relevance = 100;
+                scored.push((200, item));
+            }
+            continue;
+        }
+
+        let title_hits_all = q_tokens
+            .iter()
+            .all(|tok| entry.folded_title.contains(tok));
+        let combined_hits_all = title_hits_all
+            || q_tokens
+                .iter()
+                .all(|tok| entry.folded_title.contains(tok) || entry.folded_desc.contains(tok));
+        if !combined_hits_all {
+            continue;
+        }
+
+        let title_rel = compute_relevance(query, &entry.item.title) as u16;
+        let desc_bonus = if !title_hits_all { 10 } else { 40 };
+        let rank = title_rel * 2 + desc_bonus;
+        let mut item = entry.item.clone();
+        item.relevance = (title_rel as u8).max(if title_hits_all { 60 } else { 35 });
+        scored.push((rank, item));
+    }
+
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.created_unix.unwrap_or(0).cmp(&a.1.created_unix.unwrap_or(0)))
+            .then_with(|| b.1.size_bytes.cmp(&a.1.size_bytes))
+    });
+    scored.truncate(cap);
+    scored.into_iter().map(|(_, item)| item).collect()
+}
+
+pub async fn query_academic_torrents_with_pool(
+    pool: &SearchHttpPool,
+    client: &reqwest::Client,
+    query: &str,
+    category: SearchCategory,
+    plan: FetchPlan,
+) -> Result<Vec<SearchResultItem>> {
+    let entries = match tokio::time::timeout(
+        Duration::from_secs(9),
+        pool.get_or_fetch_catalog(
+            "academic_torrents_db",
+            client,
+            "https://academictorrents.com/database.xml",
+            "Academic Torrents",
+            Duration::from_secs(6 * 3600),
+            MAX_CATALOG_RESPONSE_BYTES,
+            parse_academic_torrents_catalog,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(c)) => c,
+        _ => {
+            pool.get_or_fetch_catalog(
+                "academic_torrents_rss",
+                client,
+                "https://academictorrents.com/rss.xml",
+                "Academic Torrents RSS",
+                Duration::from_secs(1800),
+                MAX_SEARCH_RESPONSE_BYTES,
+                parse_academic_torrents_catalog,
+            )
+            .await?
+        }
+    };
+
+    Ok(search_catalog_entries(&entries, query, plan.cap, |entry| {
+        let cat = entry
+            .item
+            .category
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match category {
+            SearchCategory::All => true,
+            SearchCategory::Books => cat.is_empty() || cat.contains("paper") || cat.contains("course"),
+            SearchCategory::Video => cat.contains("course"),
+            SearchCategory::Software => cat.contains("dataset"),
+            _ => false,
+        }
+    }))
+}
+
+pub fn parse_fosstorrents_game_markers(xml: &str) -> (HashSet<String>, Vec<String>) {
+    let mut slugs = HashSet::new();
+    let mut names = Vec::new();
+    for s in FOSS_GAME_SLUGS_FALLBACK {
+        slugs.insert((*s).to_string());
+    }
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut in_item = false;
+    let mut current_tag = String::new();
+    let mut title = String::new();
+    let mut link = String::new();
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if local == "item" {
+                    in_item = true;
+                    title.clear();
+                    link.clear();
+                } else if in_item {
+                    current_tag = local;
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if in_item {
+                    let val = unescape_xml_entities(&String::from_utf8_lossy(&t));
+                    match current_tag.as_str() {
+                        "title" if title.is_empty() => title = val,
+                        "link" if link.is_empty() => link = val,
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if local == "item" && in_item {
+                    in_item = false;
+                    if let Some(rest) = link.split("/games/").nth(1) {
+                        if let Some(slug) = rest.split('/').next() {
+                            let s = slug.trim().to_ascii_lowercase();
+                            if !s.is_empty() {
+                                slugs.insert(s);
+                            }
+                        }
+                    }
+                    let clean_name = title
+                        .trim()
+                        .strip_prefix("[Game] -")
+                        .unwrap_or(&title)
+                        .trim();
+                    let folded = fold_search_text(clean_name);
+                    if !folded.is_empty() && !names.contains(&folded) {
+                        names.push(folded);
+                    }
+                }
+                current_tag.clear();
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    (slugs, names)
+}
+
+fn parse_fosstorrents_catalog(
+    xml: &str,
+    game_slugs: &HashSet<String>,
+    game_names: &[String],
+) -> Result<Vec<CatalogEntry>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut entries = Vec::new();
+    let mut in_item = false;
+    let mut current_tag = String::new();
+
+    let mut title = String::new();
+    let mut description = String::new();
+    let mut link = String::new();
+    let mut pub_date: Option<String> = None;
+
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if local == "item" {
+                    in_item = true;
+                    title.clear();
+                    description.clear();
+                    link.clear();
+                    pub_date = None;
+                } else if in_item {
+                    current_tag = local;
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if in_item {
+                    let val = unescape_xml_entities(&String::from_utf8_lossy(&t));
+                    match current_tag.as_str() {
+                        "title" if title.is_empty() => title = val,
+                        "description" => description.push_str(&val),
+                        "link" if link.is_empty() => link = val,
+                        "pubDate" if pub_date.is_none() => pub_date = Some(val),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if local == "item" && in_item {
+                    in_item = false;
+                    if !title.is_empty() && !link.is_empty() {
+                        let slug = description
+                            .strip_prefix("Torrent for ")
+                            .and_then(|rest| rest.split(" - ").next())
+                            .map(|s| s.trim().to_ascii_lowercase());
+                        let folded_title = fold_search_text(&title);
+                        let is_game = slug
+                            .as_deref()
+                            .is_some_and(|s| game_slugs.contains(s))
+                            || game_names.iter().any(|gn| {
+                                !gn.is_empty()
+                                    && (folded_title == *gn || folded_title.starts_with(&format!("{gn} ")))
+                            });
+                        let cat_label = if is_game { "Games" } else { "Software" };
+                        let folded_desc = fold_search_text(&description);
+                        let item = finalize_item(SearchResultItem {
+                            indexer_id: "fosstorrents".to_string(),
+                            indexer_name: "FOSS Torrents".to_string(),
+                            title: title.clone(),
+                            download_url: link.clone(),
+                            publish_date: pub_date.take(),
+                            category: Some(cat_label.to_string()),
+                            details_url: Some("https://fosstorrents.com/".to_string()),
+                            verified: true,
+                            swarm_stats_unknown: true,
+                            ..Default::default()
+                        });
+                        entries.push(CatalogEntry {
+                            item,
+                            folded_title,
+                            folded_desc,
+                            is_game,
+                        });
+                    }
+                }
+                current_tag.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("FOSS Torrents RSS parse error: {}", e),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(entries)
+}
+
+pub fn parse_fosstorrents_rss(
+    xml: &str,
+    game_slugs: &HashSet<String>,
+) -> Result<Vec<SearchResultItem>> {
+    Ok(parse_fosstorrents_catalog(xml, game_slugs, &[])?
+        .into_iter()
+        .map(|e| e.item)
+        .collect())
+}
+
+pub async fn query_fosstorrents_with_pool(
+    pool: &SearchHttpPool,
+    client: &reqwest::Client,
+    query: &str,
+    category: SearchCategory,
+    plan: FetchPlan,
+) -> Result<Vec<SearchResultItem>> {
+    // Fast path: if the parsed catalog is still fresh, do zero network I/O.
+    if let Some(cached) = pool.catalogs.get("fosstorrents_all") {
+        if cached.fetched_at.elapsed() < cached.ttl {
+            let entries = cached.entries.clone();
+            drop(cached);
+            return Ok(search_catalog_entries(&entries, query, plan.cap, |entry| {
+                match category {
+                    SearchCategory::All => true,
+                    SearchCategory::Games => entry.is_game,
+                    SearchCategory::Software => !entry.is_game,
+                    _ => false,
+                }
+            }));
+        }
+    }
+
+    // Cold/expired: fetch game.xml and torrents.xml concurrently so total latency is max(), not sum().
+    let game_fut = fetch_text(
+        client.get("https://fosstorrents.com/feed/game.xml"),
+        "FOSS Torrents Games",
+    );
+    let torrents_fut = fetch_text_with_options(
+        client.get("https://fosstorrents.com/feed/torrents.xml"),
+        "FOSS Torrents",
+        MAX_SEARCH_RESPONSE_BYTES,
+        false,
+    );
+    let (game_res, torrents_res) = tokio::join!(game_fut, torrents_fut);
+
+    let (game_slugs, game_names) = match game_res {
+        Ok(xml) => parse_fosstorrents_game_markers(&xml),
+        Err(_) => (
+            FOSS_GAME_SLUGS_FALLBACK
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            Vec::new(),
+        ),
+    };
+
+    let entries = match torrents_res {
+        Ok(FetchOutcome::Body { body, etag }) => {
+            let parsed = std::sync::Arc::new(parse_fosstorrents_catalog(
+                &body,
+                &game_slugs,
+                &game_names,
+            )?);
+            pool.catalogs.insert(
+                "fosstorrents_all".to_string(),
+                CachedCatalogState {
+                    fetched_at: Instant::now(),
+                    ttl: Duration::from_secs(1800),
+                    etag,
+                    entries: parsed.clone(),
+                },
+            );
+            parsed
+        }
+        Ok(FetchOutcome::NotModified) => bail!("FOSS Torrents: unexpected 304 Not Modified"),
+        Err(e) => {
+            if let Some(cached) = pool.catalogs.get("fosstorrents_all") {
+                cached.entries.clone()
+            } else {
+                return Err(e);
+            }
+        }
+    };
+
+    Ok(search_catalog_entries(&entries, query, plan.cap, |entry| {
+        match category {
+            SearchCategory::All => true,
+            SearchCategory::Games => entry.is_game,
+            SearchCategory::Software => !entry.is_game,
+            _ => false,
+        }
+    }))
+}
+
+pub fn parse_linuxtracker_html(html: &str) -> Vec<SearchResultItem> {
+    let Ok(tr_sel) = scraper::Selector::parse("tr") else {
+        return Vec::new();
+    };
+    let Ok(name_sel) = scraper::Selector::parse("a.torrent-name") else {
+        return Vec::new();
+    };
+    let Ok(cat_sel) = scraper::Selector::parse(".category-badge") else {
+        return Vec::new();
+    };
+    let Ok(muted_sel) = scraper::Selector::parse("td.muted-cell") else {
+        return Vec::new();
+    };
+    let Ok(seeds_sel) = scraper::Selector::parse("td.seeds strong") else {
+        return Vec::new();
+    };
+    let Ok(leeches_sel) = scraper::Selector::parse("td.leeches strong") else {
+        return Vec::new();
+    };
+
+    let doc = scraper::Html::parse_document(html);
+    let mut out = Vec::new();
+    for row in doc.select(&tr_sel) {
+        let Some(name_el) = row.select(&name_sel).next() else {
+            continue;
+        };
+        let title = name_el
+            .text()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let Some(href) = name_el.value().attr("href") else {
+            continue;
+        };
+        let Some(ih) = HEX40_STEM_RE
+            .captures(href)
+            .and_then(|c| normalize_btih(Some(&c[1]), None))
+        else {
+            continue;
+        };
+        if title.is_empty() {
+            continue;
+        }
+
+        let category = row
+            .select(&cat_sel)
+            .next()
+            .map(|e| e.text().collect::<String>().trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut muted_cells = row
+            .select(&muted_sel)
+            .map(|e| e.text().collect::<String>().trim().to_string());
+        let publish_date = muted_cells.next().filter(|s| !s.is_empty());
+        let created_unix = publish_date
+            .as_deref()
+            .and_then(|s| NaiveDate::parse_from_str(s, "%b %d, %Y").ok())
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|dt| dt.and_utc().timestamp());
+        let size_bytes = muted_cells
+            .next()
+            .map(|s| parse_human_size_bytes(&s))
+            .unwrap_or(0);
+
+        let seeders = row
+            .select(&seeds_sel)
+            .next()
+            .and_then(|e| e.text().collect::<String>().replace(',', "").trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let leechers = row
+            .select(&leeches_sel)
+            .next()
+            .and_then(|e| e.text().collect::<String>().replace(',', "").trim().parse::<u32>().ok())
+            .unwrap_or(0);
+
+        let dl_torrent = format!("https://rss.linuxtracker.org/download/{ih}.torrent");
+        let boosted = build_boosted_magnet(&ih, &title, None);
+        let details_url = Some(resolve_relative_url("https://linuxtracker.org", href));
+
+        out.push(finalize_item(SearchResultItem {
+            indexer_id: "linuxtracker".to_string(),
+            indexer_name: "LinuxTracker".to_string(),
+            title,
+            download_url: dl_torrent,
+            magnet_url: Some(boosted),
+            info_hash: Some(ih),
+            size_bytes,
+            seeders,
+            leechers,
+            publish_date,
+            category,
+            details_url,
+            verified: true,
+            created_unix,
+            ..Default::default()
+        }));
+    }
+    out
+}
+
+pub async fn query_linuxtracker(
+    client: &reqwest::Client,
+    query: &str,
+    plan: FetchPlan,
+) -> Result<Vec<SearchResultItem>> {
+    let mut items = fetch_pages(plan.pages(1, 3), |page| {
+        let mut url = url::Url::parse("https://linuxtracker.org/torrents/").expect("static url");
+        {
+            let mut qp = url.query_pairs_mut();
+            qp.append_pair("q", query);
+            if page > 0 {
+                qp.append_pair("page", &(page + 1).to_string());
+            }
+        }
+        let rb = client.get(url);
+        async move { Ok(parse_linuxtracker_html(&fetch_text(rb, "LinuxTracker").await?)) }
+    })
+    .await?;
+    items.truncate(plan.cap);
+    Ok(items)
+}
+
+// ============================================================================
 // User-Extensible Torznab (Prowlarr / Jackett) & Cardigann v11/v12 YAML
 // ============================================================================
 
@@ -2407,12 +3298,41 @@ pub async fn query_fitgirl(
 fn torznab_default_cats(category: SearchCategory) -> Option<&'static str> {
     match category {
         SearchCategory::All => None,
-        SearchCategory::Video => Some("2000,5000"),
+        SearchCategory::Video => Some("2000,5000,3020"),
         SearchCategory::Audio => Some("3000"),
         SearchCategory::Software => Some("4000"),
         SearchCategory::Games => Some("1000,4050"),
         SearchCategory::Anime => Some("5070"),
-        SearchCategory::Books => Some("7000"),
+        SearchCategory::Books => Some("7000,3030"),
+    }
+}
+
+/// Verifies connectivity and API key auth against a user-configured Torznab endpoint (`?t=caps`).
+pub async fn test_torznab_indexer(
+    indexer: &TorznabIndexerConfig,
+    bound_interface: Option<&str>,
+    global_proxy: Option<&str>,
+) -> Result<String> {
+    let proxy = indexer.proxy_url.as_deref().or(global_proxy);
+    let client = build_bound_http_client(bound_interface, proxy, 8)?;
+    let mut url = url::Url::parse(indexer.base_url.trim())
+        .with_context(|| format!("Invalid Torznab URL for '{}'", indexer.name))?;
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("t", "caps");
+        if !indexer.api_key.trim().is_empty() {
+            qp.append_pair("apikey", indexer.api_key.trim());
+        }
+    }
+    let body = fetch_text(client.get(url), &format!("Torznab '{}'", indexer.name)).await?;
+    let trimmed = body.trim();
+    if trimmed.contains("<error ") {
+        bail!("Torznab endpoint returned an API error (check API key or URL)");
+    }
+    if trimmed.contains("<caps") || trimmed.contains("<rss") || trimmed.contains("<channel") {
+        Ok(format!("Connected to '{}' (Torznab verified)", indexer.name))
+    } else {
+        bail!("Unexpected non-Torznab response from '{}'", indexer.base_url)
     }
 }
 
@@ -2715,6 +3635,39 @@ fn handle_torznab_attrs(
     }
 }
 
+pub fn parse_cardigann_definition_summary(yaml_source: &str) -> Result<CardigannSummary> {
+    let def: CardigannYamlDefinition =
+        serde_yaml::from_str(yaml_source).context("Invalid Cardigann YAML schema")?;
+    if def.id.trim().is_empty() || def.name.trim().is_empty() {
+        bail!("Cardigann YAML must specify non-empty 'id' and 'name'");
+    }
+    if def.links.is_empty() {
+        bail!("Cardigann YAML missing 'links' base URL");
+    }
+    if def.search.paths.is_empty() {
+        bail!("Cardigann YAML missing 'search.paths'");
+    }
+    Ok(CardigannSummary {
+        id: def.id,
+        name: def.name,
+        description: def.description,
+        links: def.links,
+    })
+}
+
+fn render_cardigann_template(template: &str, query: &str, url_encode: bool) -> String {
+    let val = if url_encode {
+        urlencoding::encode(query).into_owned()
+    } else {
+        query.to_string()
+    };
+    template
+        .replace("{{ .Keywords }}", &val)
+        .replace("{{.Keywords}}", &val)
+        .replace("{{ .Query.Keywords }}", &val)
+        .replace("{{.Query.Keywords}}", &val)
+}
+
 /// Evaluates a user-supplied Cardigann v11/v12 YAML definition against a query.
 pub async fn evaluate_cardigann_yaml(
     yaml_source: &str,
@@ -2746,7 +3699,24 @@ pub async fn evaluate_cardigann_yaml_with_pool(
     let mut last_err: Option<anyhow::Error> = None;
 
     for p in &def.search.paths {
-        let path_rendered = p.path.replace("{{ .Keywords }}", &urlencoding::encode(query));
+        let path_rendered = render_cardigann_template(&p.path, query, true);
+        let is_post = p
+            .method
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("post"));
+        let mut merged_inputs: Vec<(String, String)> = Vec::new();
+        for (k, v) in &def.search.inputs {
+            merged_inputs.push((k.clone(), render_cardigann_template(v, query, false)));
+        }
+        for (k, v) in &p.inputs {
+            let rendered = render_cardigann_template(v, query, false);
+            if let Some(existing) = merged_inputs.iter_mut().find(|(ek, _)| ek == k) {
+                existing.1 = rendered;
+            } else {
+                merged_inputs.push((k.clone(), rendered));
+            }
+        }
+
         let mut fetched: Option<(String, String)> = None;
         for raw_base in &def.links {
             let base = raw_base.trim().trim_end_matches('/');
@@ -2758,14 +3728,43 @@ pub async fn evaluate_cardigann_yaml_with_pool(
             else {
                 continue;
             };
-            if !def.search.inputs.is_empty() {
-                let mut qp = url.query_pairs_mut();
-                for (k, v) in &def.search.inputs {
-                    let rendered = v.replace("{{ .Keywords }}", query);
-                    qp.append_pair(k, &rendered);
+            let mut rb = if is_post {
+                let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                for (k, v) in &merged_inputs {
+                    ser.append_pair(k, v);
+                }
+                client
+                    .post(url)
+                    .header(
+                        reqwest::header::CONTENT_TYPE,
+                        "application/x-www-form-urlencoded",
+                    )
+                    .body(ser.finish())
+            } else {
+                if !merged_inputs.is_empty() {
+                    let mut qp = url.query_pairs_mut();
+                    for (k, v) in &merged_inputs {
+                        qp.append_pair(k, v);
+                    }
+                }
+                client.get(url)
+            };
+            for (hk, hv) in &def.search.headers {
+                match hv {
+                    serde_yaml::Value::String(s) => {
+                        rb = rb.header(hk, s);
+                    }
+                    serde_yaml::Value::Sequence(seq) => {
+                        for item in seq {
+                            if let Some(s) = item.as_str() {
+                                rb = rb.header(hk, s);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
-            match fetch_text(client.get(url), &def.name).await {
+            match fetch_text(rb, &def.name).await {
                 Ok(body) => {
                     fetched = Some((base.to_string(), body));
                     break;
@@ -2777,10 +3776,26 @@ pub async fn evaluate_cardigann_yaml_with_pool(
         let Some((base, body)) = fetched else {
             continue;
         };
+        if let Some(ref msg) = def
+            .search
+            .response
+            .as_ref()
+            .and_then(|r| r.no_results_message.as_ref())
+        {
+            if !msg.is_empty() && body.contains(msg.as_str()) {
+                continue;
+            }
+        }
         let resp_kind = p
             .response
             .as_ref()
             .map(|r| r.kind.to_ascii_lowercase())
+            .or_else(|| {
+                def.search
+                    .response
+                    .as_ref()
+                    .and_then(|r| r.kind.as_deref().map(str::to_ascii_lowercase))
+            })
             .unwrap_or_else(|| "html".to_string());
 
         if resp_kind == "json" {
@@ -2805,25 +3820,34 @@ fn extract_cardigann_json(
     body: &str,
 ) -> Result<Vec<SearchResultItem>> {
     let root: serde_json::Value = serde_json::from_str(body)?;
-    let rows_val = json_dot_lookup(&root, &def.search.rows.selector).unwrap_or(&root);
+    let row_sel = def
+        .search
+        .effective_rows()
+        .map(|r| r.selector.as_str())
+        .unwrap_or("");
+    let rows_val = json_dot_lookup(&root, row_sel).unwrap_or(&root);
     let Some(arr) = rows_val.as_array() else {
         return Ok(Vec::new());
     };
+    let fields = def.search.effective_fields();
 
     let mut out = Vec::new();
     for row in arr {
         let get_str = |field: &str| -> Option<String> {
-            let f = def.search.fields.get(field)?;
-            if let Some(ref sel) = f.selector {
+            let f = fields.get(field)?;
+            let raw = if let Some(ref sel) = f.selector {
                 let v = json_dot_lookup(row, sel)?;
                 match v {
-                    serde_json::Value::String(s) => Some(s.clone()),
-                    serde_json::Value::Number(n) => Some(n.to_string()),
-                    _ => None,
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Number(n) => n.to_string(),
+                    serde_json::Value::Bool(b) => b.to_string(),
+                    _ => return None,
                 }
             } else {
-                f.text.clone()
-            }
+                f.text.clone()?
+            };
+            let cleaned = apply_cardigann_filters(raw, &f.filters).trim().to_string();
+            (!cleaned.is_empty()).then_some(cleaned)
         };
 
         let title = get_str("title").unwrap_or_default();
@@ -2845,13 +3869,17 @@ fn extract_cardigann_json(
             continue;
         }
         let size_bytes = get_str("size")
-            .and_then(|s| s.parse::<u64>().ok())
+            .map(|s| {
+                s.trim()
+                    .parse::<u64>()
+                    .unwrap_or_else(|_| parse_human_size_bytes(&s))
+            })
             .unwrap_or(0);
         let seeders = get_str("seeders")
-            .and_then(|s| s.parse::<u32>().ok())
+            .and_then(|s| s.replace(',', "").trim().parse::<u32>().ok())
             .unwrap_or(0);
         let leechers = get_str("leechers")
-            .and_then(|s| s.parse::<u32>().ok())
+            .and_then(|s| s.replace(',', "").trim().parse::<u32>().ok())
             .unwrap_or(0);
 
         out.push(finalize_item(SearchResultItem {
@@ -2908,6 +3936,9 @@ fn apply_cardigann_filters(mut val: String, filters: &[CardigannFilter]) -> Stri
                     val = decoded.into_owned();
                 }
             }
+            "urlencode" => {
+                val = urlencoding::encode(&val).into_owned();
+            }
             "prepend" => {
                 if let Some(s) = f.args.as_ref().and_then(|a| a.as_str()) {
                     val = format!("{s}{val}");
@@ -2916,6 +3947,49 @@ fn apply_cardigann_filters(mut val: String, filters: &[CardigannFilter]) -> Stri
             "append" => {
                 if let Some(s) = f.args.as_ref().and_then(|a| a.as_str()) {
                     val.push_str(s);
+                }
+            }
+            "regexp" => {
+                if let Some(pat) = f.args.as_ref().and_then(|a| a.as_str()) {
+                    if let Ok(re) = Regex::new(pat) {
+                        val = re
+                            .captures(&val)
+                            .and_then(|c| c.get(1).or_else(|| c.get(0)))
+                            .map(|m| m.as_str().to_string())
+                            .unwrap_or_default();
+                    }
+                }
+            }
+            "split" => {
+                if let Some(seq) = f.args.as_ref().and_then(|a| a.as_sequence()) {
+                    if seq.len() >= 2 {
+                        if let Some(sep) = seq[0].as_str() {
+                            let idx_opt = seq[1]
+                                .as_i64()
+                                .or_else(|| seq[1].as_str().and_then(|s| s.parse::<i64>().ok()));
+                            if let Some(raw_idx) = idx_opt {
+                                let parts: Vec<&str> = val.split(sep).collect();
+                                let resolved = if raw_idx < 0 {
+                                    parts.len().checked_sub((-raw_idx) as usize)
+                                } else {
+                                    Some(raw_idx as usize)
+                                };
+                                val = resolved
+                                    .and_then(|i| parts.get(i))
+                                    .map(|s| (*s).to_string())
+                                    .unwrap_or_default();
+                            }
+                        }
+                    }
+                }
+            }
+            "querystring" => {
+                if let Some(param) = f.args.as_ref().and_then(|a| a.as_str()) {
+                    let query_part = val.split_once('?').map(|(_, q)| q).unwrap_or(&val);
+                    val = url::form_urlencoded::parse(query_part.as_bytes())
+                        .find(|(k, _)| k == param)
+                        .map(|(_, v)| v.into_owned())
+                        .unwrap_or_default();
                 }
             }
             "replace" => {
@@ -2967,12 +4041,32 @@ fn extract_cardigann_dom_field(
     let raw = if let Some(ref attr) = field.attribute {
         el.value().attr(attr).map(str::to_string)
     } else {
-        let joined = el
-            .text()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let removed_ids: HashSet<_> = field
+            .remove
+            .as_deref()
+            .and_then(|r| scraper::Selector::parse(r.trim()).ok())
+            .map(|rem_sel| el.select(&rem_sel).map(|e| e.id()).collect())
+            .unwrap_or_default();
+
+        let joined = if removed_ids.is_empty() {
+            el.text()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            el.descendants()
+                .filter_map(|node| {
+                    let text = node.value().as_text()?;
+                    if node.ancestors().any(|anc| removed_ids.contains(&anc.id())) {
+                        return None;
+                    }
+                    let t = text.trim();
+                    (!t.is_empty()).then_some(t)
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         (!joined.is_empty()).then_some(joined)
     }?;
 
@@ -2986,14 +4080,15 @@ pub fn extract_cardigann_html(
     base_url: &str,
     html: &str,
 ) -> Vec<SearchResultItem> {
-    if !def.search.fields.is_empty() {
-        if let Ok(row_sel) = scraper::Selector::parse(def.search.rows.selector.trim()) {
+    let fields = def.search.effective_fields();
+    if let (false, Some(row_cfg)) = (fields.is_empty(), def.search.effective_rows()) {
+        if let Ok(row_sel) = scraper::Selector::parse(row_cfg.selector.trim()) {
             let doc = scraper::Html::parse_document(html);
             let mut out = Vec::new();
-            for row in doc.select(&row_sel) {
+            let skip = row_cfg.after.unwrap_or(0);
+            for row in doc.select(&row_sel).skip(skip) {
                 let get_field = |name: &str| -> Option<String> {
-                    def.search
-                        .fields
+                    fields
                         .get(name)
                         .and_then(|f| extract_cardigann_dom_field(&row, f))
                 };
@@ -3305,15 +4400,19 @@ fn spawn_fanout_tasks(
     bound_interface: Option<&str>,
     global_proxy: Option<&str>,
 ) {
-    let builtin_timeout = Duration::from_secs(if plan.deep { 12 } else { 6 });
+    let builtin_timeout = Duration::from_secs(if plan.deep { 12 } else { 8 });
+    let catalog_timeout = Duration::from_secs(14);
     let custom_timeout = Duration::from_secs(if plan.deep { 14 } else { 8 });
 
     let shared_client = pool
         .client_for(
             bound_interface,
             global_proxy,
-            if plan.deep { 11 } else { 6 },
+            if plan.deep { 11 } else { 7 },
         )
+        .ok();
+    let catalog_client = pool
+        .client_for(bound_interface, global_proxy, 13)
         .ok();
 
     for provider in builtin_providers
@@ -3322,7 +4421,20 @@ fn spawn_fanout_tasks(
         .cloned()
     {
         let q = query.to_string();
-        let client_opt = shared_client.clone();
+        let is_catalog = matches!(
+            provider.id.as_str(),
+            "academic_torrents" | "fosstorrents"
+        );
+        let client_opt = if is_catalog {
+            catalog_client.clone()
+        } else {
+            shared_client.clone()
+        };
+        let eff_timeout = if is_catalog {
+            catalog_timeout
+        } else {
+            builtin_timeout
+        };
         let pool_ref = pool.clone();
         set.spawn(async move {
             let t0 = Instant::now();
@@ -3361,6 +4473,14 @@ fn spawn_fanout_tasks(
                     "apibay" => query_apibay(&client, &q, category, plan).await,
                     "nyaa" => query_nyaa(&client, &q, category, plan).await,
                     "archive_org" => query_archive_org(&client, &q, category, plan).await,
+                    "academic_torrents" => {
+                        query_academic_torrents_with_pool(&pool_ref, &client, &q, category, plan)
+                            .await
+                    }
+                    "fosstorrents" => {
+                        query_fosstorrents_with_pool(&pool_ref, &client, &q, category, plan).await
+                    }
+                    "linuxtracker" => query_linuxtracker(&client, &q, plan).await,
                     "subsplease" => query_subsplease(&client, &q, plan).await,
                     "tokyotosho" => query_tokyotosho(&client, &q, plan).await,
                     "dmhy" => query_dmhy(&client, &q, plan).await,
@@ -3371,7 +4491,7 @@ fn spawn_fanout_tasks(
                 }
             };
 
-            match tokio::time::timeout(builtin_timeout, fut).await {
+            match tokio::time::timeout(eff_timeout, fut).await {
                 Ok(Ok(items)) => {
                     pool_ref.record_outcome(&provider.id, true, None);
                     (
@@ -3402,7 +4522,7 @@ fn spawn_fanout_tasks(
                     )
                 }
                 Err(_) => {
-                    let msg = format!("Timed out ({}s)", builtin_timeout.as_secs());
+                    let msg = format!("Timed out ({}s)", eff_timeout.as_secs());
                     pool_ref.record_outcome(&provider.id, false, Some(&msg));
                     (
                         ProviderSearchStat {
@@ -4334,7 +5454,7 @@ search:
     }
 
     #[test]
-    fn test_default_builtin_providers_enables_all_twelve_verified_engines() {
+    fn test_default_builtin_providers_enables_all_fifteen_verified_engines() {
         let providers = default_builtin_providers();
         let ids: Vec<&str> = providers.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(
@@ -4346,6 +5466,9 @@ search:
                 "apibay",
                 "nyaa",
                 "archive_org",
+                "academic_torrents",
+                "fosstorrents",
+                "linuxtracker",
                 "subsplease",
                 "tokyotosho",
                 "dmhy",
@@ -4377,13 +5500,16 @@ search:
             },
         ];
         let reconciled = reconcile_builtin_providers(&legacy);
-        assert_eq!(reconciled.len(), 12);
+        assert_eq!(reconciled.len(), 15);
         assert!(!reconciled.iter().find(|p| p.id == "knaben").unwrap().enabled);
         assert_eq!(
             reconciled.iter().find(|p| p.id == "knaben").unwrap().name,
             "Knaben Meta-Index"
         );
         assert!(reconciled.iter().find(|p| p.id == "nyaa").unwrap().enabled);
+        assert!(reconciled.iter().find(|p| p.id == "academic_torrents").unwrap().enabled);
+        assert!(reconciled.iter().find(|p| p.id == "fosstorrents").unwrap().enabled);
+        assert!(reconciled.iter().find(|p| p.id == "linuxtracker").unwrap().enabled);
         assert!(reconciled.iter().find(|p| p.id == "fitgirl").unwrap().enabled);
         assert!(!reconciled.iter().any(|p| p.id == "removed_legacy_engine"));
     }
@@ -4883,8 +6009,168 @@ search:
         assert!(merged_hl[0].verified);
     }
 
+    #[test]
+    fn test_parse_academic_torrents_fosstorrents_and_linuxtracker() {
+        // Academic Torrents XML catalog & category filtering
+        let at_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>Deep Learning Book (PDF)</title>
+            <category>Paper</category>
+            <infohash>9c11420afbbb9000229d77ee0e1e6b128b94e20a</infohash>
+            <link>https://academictorrents.com/details/9c11420afbbb9000229d77ee0e1e6b128b94e20a</link>
+            <description>Open access textbook on neural networks.</description>
+            <size>1047867</size>
+          </item>
+          <item>
+            <title>MIT OpenCourseWare Algorithms Video Lectures</title>
+            <category>Course</category>
+            <infohash>98b2ebf6109ec6810b54ec51af66c401eaf243d8</infohash>
+            <link>https://academictorrents.com/details/98b2ebf6109ec6810b54ec51af66c401eaf243d8</link>
+            <size>5368709120</size>
+          </item>
+        </channel></rss>"#;
+        let at_catalog = parse_academic_torrents_catalog(at_xml).unwrap();
+        assert_eq!(at_catalog.len(), 2);
+        assert!(at_catalog[0].item.verified);
+        let at_books = search_catalog_entries(&at_catalog, "deep learning", 20, |e| {
+            e.item.category.as_deref() == Some("Paper")
+        });
+        assert_eq!(at_books.len(), 1);
+        assert_eq!(at_books[0].size_bytes, 1_047_867);
+
+        // FOSS Torrents RSS & Games vs Software separation
+        let game_feed = r#"<rss version="2.0"><channel><item>
+            <title>[Game] - 0 A.D.</title>
+            <link>https://fosstorrents.com/games/0ad/?ref=rss</link>
+        </item></channel></rss>"#;
+        let (slugs, names) = parse_fosstorrents_game_markers(game_feed);
+        assert!(slugs.contains("0ad"));
+
+        let foss_xml = r#"<rss version="2.0"><channel>
+          <item>
+            <title>0 A.D. 0.28.0 - macOS (aarch64)</title>
+            <description>Torrent for 0ad - macOS (aarch64)</description>
+            <link>https://fosstorrents.com/direct-files/0ad-0.28.0-macos-aarch64.dmg.torrent</link>
+            <guid isPermaLink="false">fa375a9c7737cef3145285ac00bc5f60f4006e25a97ee4a94f991a8153ef22b9</guid>
+            <pubDate>Wed, 11 Mar 2026 22:07:09 -0300</pubDate>
+          </item>
+          <item>
+            <title>Debian 13.0 ARM64 Netinst</title>
+            <description>Torrent for debian - arm64</description>
+            <link>https://fosstorrents.com/direct-files/debian-13-arm64.iso.torrent</link>
+          </item>
+        </channel></rss>"#;
+        let foss_catalog = parse_fosstorrents_catalog(foss_xml, &slugs, &names).unwrap();
+        assert_eq!(foss_catalog.len(), 2);
+        assert!(foss_catalog[0].is_game);
+        assert!(!foss_catalog[1].is_game);
+        assert!(foss_catalog[0].item.quality_tags.contains(&"ARM64".to_string()));
+        let foss_games = search_catalog_entries(&foss_catalog, "0ad", 10, |e| e.is_game);
+        assert_eq!(foss_games.len(), 1);
+        assert_eq!(
+            foss_games[0].download_url,
+            "https://fosstorrents.com/direct-files/0ad-0.28.0-macos-aarch64.dmg.torrent"
+        );
+
+        // LinuxTracker HTML parser
+        let lt_html = r#"<table><tbody><tr>
+          <td class="torrent-name-cell">
+            <a class="torrent-name" href="/torrents/dafc8c076ca2f3ed376eeae7c76a0d6be2415c45/">ubuntu-26.04-desktop-arm64.iso</a>
+          </td>
+          <td><span class="category-badge">Ubuntu</span></td>
+          <td class="muted-cell">Oct 25, 2026</td>
+          <td class="numeric muted-cell">6.1 GB</td>
+          <td class="numeric seeds stat-stack"><strong>42</strong></td>
+          <td class="numeric leeches stat-stack"><strong>3</strong></td>
+        </tr></tbody></table>"#;
+        let lt = parse_linuxtracker_html(lt_html);
+        assert_eq!(lt.len(), 1);
+        assert_eq!(lt[0].seeders, 42);
+        assert_eq!(lt[0].leechers, 3);
+        assert_eq!(lt[0].category.as_deref(), Some("Ubuntu"));
+        assert!(lt[0].created_unix.is_some());
+        assert_eq!(
+            lt[0].download_url,
+            "https://rss.linuxtracker.org/download/dafc8c076ca2f3ed376eeae7c76a0d6be2415c45.torrent"
+        );
+        assert!(lt[0].magnet_url.as_deref().is_some_and(|m| m.starts_with("magnet:?")));
+
+        // Category routing for new providers
+        assert!(provider_supports_category("academic_torrents", SearchCategory::Books));
+        assert!(!provider_supports_category("academic_torrents", SearchCategory::Games));
+        assert!(provider_supports_category("fosstorrents", SearchCategory::Games));
+        assert!(!provider_supports_category("fosstorrents", SearchCategory::Books));
+        assert!(provider_supports_category("linuxtracker", SearchCategory::Software));
+        assert!(!provider_supports_category("linuxtracker", SearchCategory::Audio));
+    }
+
+    #[test]
+    fn test_cardigann_v12_response_block_remove_and_filters() {
+        let yaml = r#"
+id: open-media-v12
+name: Open Media Index
+links:
+  - https://example.org
+search:
+  paths:
+    - path: search
+      method: post
+      inputs:
+        q: "{{ .Query.Keywords }}"
+  response:
+    type: html
+    rows:
+      selector: table.list tr
+      after: 1
+    fields:
+      title:
+        selector: td.name
+        remove: span.badge
+      download:
+        selector: td.dl a
+        attribute: href
+        filters:
+          - name: querystring
+            args: link
+      infohash:
+        selector: td.hash
+        filters:
+          - name: regexp
+            args: "hash:([0-9a-fA-F]{40})"
+      seeders:
+        selector: td.peers
+        filters:
+          - name: split
+            args: ["/", 0]
+          - name: trim
+"#;
+        let summary = parse_cardigann_definition_summary(yaml).unwrap();
+        assert_eq!(summary.id, "open-media-v12");
+        assert_eq!(summary.name, "Open Media Index");
+
+        let def: CardigannYamlDefinition = serde_yaml::from_str(yaml).unwrap();
+        let html = r#"<table class="list">
+          <tr><th>Header</th></tr>
+          <tr>
+            <td class="name">Big Buck Bunny <span class="badge">FEATURED</span> 1080p</td>
+            <td class="dl"><a href="/redir?link=https%3A%2F%2Fexample.org%2Fbbb.torrent">DL</a></td>
+            <td class="hash">hash:2E5D3184BCAB91FEED65ADCC97C7C19B8C46DF51</td>
+            <td class="peers">180 / 12</td>
+          </tr>
+        </table>"#;
+        let items = extract_cardigann_html(&def, "https://example.org", html);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Big Buck Bunny 1080p");
+        assert_eq!(items[0].seeders, 180);
+        assert_eq!(
+            items[0].info_hash.as_deref(),
+            Some("2e5d3184bcab91feed65adcc97c7c19b8c46df51")
+        );
+    }
+
     #[tokio::test]
-    #[ignore = "live network smoke verification across all 12 public providers"]
+    #[ignore = "live network smoke verification across all 15 public providers"]
     async fn test_live_twelve_engine_fanout_smoke() {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();

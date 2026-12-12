@@ -42,9 +42,9 @@ use crate::{
     search::{
         deduplicate_and_rank_results, default_builtin_providers, filter_and_sort_cached_items,
         query_apibay_trending, reconcile_builtin_providers, search_all_sources_stream,
-        search_all_sources_with_pool, BuiltinProviderConfig, SearchCategory, SearchHttpPool,
-        SearchQueryRequest, SearchResponse, SearchResultItem, SearchStreamEvent,
-        TorznabIndexerConfig,
+        search_all_sources_with_pool, test_torznab_indexer as probe_torznab_indexer,
+        BuiltinProviderConfig, SearchCategory, SearchHttpPool, SearchQueryRequest, SearchResponse,
+        SearchResultItem, SearchStreamEvent, TorznabIndexerConfig,
     },
     security::stamp_quarantine_paths,
     services::{start_localhost_http_server, start_unix_socket_server},
@@ -466,7 +466,7 @@ impl SlipstreamDaemon {
             outbound_non_bittorrent_summary: vec![
                 "Zero analytics, zero telemetry, zero crash-reporting beacons, zero ad SDKs, zero license servers (100% Free & Open Forever).".to_string(),
                 "VPN Leak Diagnostics (only when manually clicked by user): GET https://api.ipify.org bound to active utun interface.".to_string(),
-                "Built-in public search engines (Knaben, Bitsearch, Torrents-CSV, ApiBay, Nyaa, Internet Archive, SubsPlease, Tokyo Toshokan, DMHY, ACG.RIP, Mikan, FitGirl Repacks — each individually toggleable) + user Torznab / Cardigann / RSS feeds + optional BEP-15 UDP tracker swarm scrape (tracker.opentrackr.org, open.stealth.si): queried strictly on user search over active IP_BOUND_IF VPN interface (UDP scrape disabled when SOCKS5 proxy or kill-switch is active).".to_string(),
+                "Built-in public search engines (Knaben, Bitsearch, Torrents-CSV, ApiBay, Nyaa, Internet Archive, Academic Torrents, FOSS Torrents, LinuxTracker, SubsPlease, Tokyo Toshokan, DMHY, ACG.RIP, Mikan, FitGirl Repacks — each individually toggleable) + user Torznab / Cardigann / RSS feeds + optional BEP-15 UDP tracker swarm scrape (tracker.opentrackr.org, open.stealth.si): queried strictly on user search over active IP_BOUND_IF VPN interface (UDP scrape disabled when SOCKS5 proxy or kill-switch is active).".to_string(),
             ],
         }
     }
@@ -596,6 +596,17 @@ impl SlipstreamDaemon {
 
     pub fn search_pool(&self) -> &Arc<SearchHttpPool> {
         &self.search_pool
+    }
+
+    pub async fn test_torznab_indexer(&self, indexer: &TorznabIndexerConfig) -> Result<String> {
+        if *self.shield_status.read() == ShieldStatus::HaltedBlocked {
+            bail!(
+                "VPN Sentinel Kill-Switch is active — outbound indexer test blocked to prevent clearnet leak"
+            );
+        }
+        let proxy = self.settings.read().socks5_proxy_url.clone();
+        let bound = self.bound_interface.read().clone();
+        probe_torznab_indexer(indexer, bound.as_deref(), proxy.as_deref()).await
     }
 
     pub async fn browse_trending(
@@ -1259,7 +1270,7 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_settings_json_upgrades_with_all_twelve_builtin_providers() {
+    fn test_legacy_settings_json_upgrades_with_all_fifteen_builtin_providers() {
         let mut val = serde_json::to_value(AppSettings::default_for_home()).unwrap();
         if let Some(obj) = val.as_object_mut() {
             obj.remove("builtin_providers");
@@ -1269,7 +1280,7 @@ mod tests {
         }
         let legacy_json = serde_json::to_string(&val).unwrap();
         let upgraded: AppSettings = serde_json::from_str(&legacy_json).unwrap();
-        assert_eq!(upgraded.builtin_providers.len(), 12);
+        assert_eq!(upgraded.builtin_providers.len(), 15);
         assert!(upgraded.builtin_providers.iter().all(|p| p.enabled));
         assert!(upgraded.stop_seeding_on_complete);
         assert!(!upgraded.max_seed_ratio_enabled);

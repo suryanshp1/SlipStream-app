@@ -30,6 +30,7 @@
     TorrentSummary,
   } from '../lib/types';
   import {
+    extractCardigannMeta,
     formatBytes,
     formatRelativeAge,
     formatSpeed,
@@ -304,6 +305,66 @@
               ></span>
               <span>{prov.name.replace(' Meta-Index', '')}</span>
               {#if prov.enabled && stat}
+                <span class="engine-stat">
+                  {stat.ok ? `${stat.result_count} · ${stat.elapsed_ms}ms` : 'ERR'}
+                </span>
+              {/if}
+            </button>
+          {/each}
+        {/if}
+        {#if settings?.torznab_indexers}
+          {#each settings.torznab_indexers as idx}
+            {@const stat = searchProviderStats.find((s) => s.provider_id === idx.id)}
+            {@const isFiltered = searchSourceFilter === idx.id}
+            <button
+              type="button"
+              class="engine-chip mono"
+              class:enabled={idx.enabled}
+              class:filtered={isFiltered}
+              class:errored={idx.enabled && stat && !stat.ok}
+              title={stat?.error
+                ? `${idx.name}: ${stat.error}`
+                : searchResults.length > 0
+                  ? `${idx.name} (Click to filter · Alt-Click to ${idx.enabled ? 'disable' : 'enable'})`
+                  : `Click to ${idx.enabled ? 'disable' : 'enable'} ${idx.name}`}
+              onclick={(e) => onSelectProviderChip(idx.id, idx.name, e.altKey || e.shiftKey)}
+            >
+              <span
+                class="engine-dot"
+                class:ok={idx.enabled && (!stat || stat.ok)}
+                class:err={idx.enabled && Boolean(stat && !stat.ok)}
+              ></span>
+              <span>{idx.name}</span>
+              {#if idx.enabled && stat}
+                <span class="engine-stat">
+                  {stat.ok ? `${stat.result_count} · ${stat.elapsed_ms}ms` : 'ERR'}
+                </span>
+              {/if}
+            </button>
+          {/each}
+        {/if}
+        {#if settings?.cardigann_yamls}
+          {#each settings.cardigann_yamls as yaml, i}
+            {@const meta = extractCardigannMeta(yaml, i)}
+            {@const pid = `cardigann_${i + 1}`}
+            {@const stat = searchProviderStats.find((s) => s.provider_id === pid)}
+            {@const isFiltered = searchSourceFilter === meta.id || searchSourceFilter === pid}
+            <button
+              type="button"
+              class="engine-chip mono"
+              class:enabled={true}
+              class:filtered={isFiltered}
+              class:errored={Boolean(stat && !stat.ok)}
+              title={stat?.error ? `${meta.name}: ${stat.error}` : `${meta.name} (Click to filter)`}
+              onclick={() => onSelectProviderChip(meta.id, meta.name, false)}
+            >
+              <span
+                class="engine-dot"
+                class:ok={!stat || stat.ok}
+                class:err={Boolean(stat && !stat.ok)}
+              ></span>
+              <span>{meta.name}</span>
+              {#if stat}
                 <span class="engine-stat">
                   {stat.ok ? `${stat.result_count} · ${stat.elapsed_ms}ms` : 'ERR'}
                 </span>
