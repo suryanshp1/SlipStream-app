@@ -151,7 +151,18 @@ if [[ "$SKIP_BUILD" == false ]]; then
   if [[ "$TARGET" != "native" ]]; then
     TAURI_ARGS+=(--target "$TARGET")
   fi
-  npx tauri "${TAURI_ARGS[@]}"
+  # build-dmg.sh handles inside-out codesigning and notarization after bundling slipstream-cli;
+  # strip Apple signing env vars here so empty CI secrets (e.g. APPLE_SIGNING_IDENTITY="")
+  # do not cause tauri-bundler to invoke `codesign --sign ""`.
+  env \
+    -u APPLE_SIGNING_IDENTITY \
+    -u APPLE_CERTIFICATE \
+    -u APPLE_CERTIFICATE_PASSWORD \
+    -u APPLE_API_KEY \
+    -u APPLE_API_KEY_PATH \
+    -u APPLE_API_ISSUER \
+    -u APPLE_API_KEY_ID \
+    npx tauri "${TAURI_ARGS[@]}"
 
   if [[ "$SKIP_CLI" == false && "$TARGET" != "universal-apple-darwin" ]]; then
     echo "==> Building slipstream-cli..."
