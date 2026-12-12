@@ -95,10 +95,13 @@ jobs:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
           for v in APPLE_SIGNING_IDENTITY APPLE_API_KEY_ID APPLE_API_ISSUER; do
-            if [[ -z "${!v:-}" ]]; then
+            if [[ -z "${!v//[[:space:]]/}" ]]; then
               unset "$v"
             fi
           done
+          if [[ -n "${APPLE_SIGNING_IDENTITY:-}" && -z "${KEYCHAIN_PATH:-}" ]]; then
+            echo "::warning::APPLE_SIGNING_IDENTITY is set, but APPLE_CERTIFICATE_P12_BASE64 was not imported; codesign will fail unless the identity exists in the runner keychain."
+          fi
           chmod +x ./scripts/build-dmg.sh
           if [[ -n "${APPLE_SIGNING_IDENTITY:-}" && -n "${APPLE_API_KEY_P8_PATH:-}" ]]; then
             ./scripts/build-dmg.sh \

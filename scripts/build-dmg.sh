@@ -147,13 +147,13 @@ if [[ "$SKIP_BUILD" == false ]]; then
     npm ci
   fi
 
-  TAURI_ARGS=(build --bundles app)
+  TAURI_ARGS=(build --bundles app --no-sign)
   if [[ "$TARGET" != "native" ]]; then
     TAURI_ARGS+=(--target "$TARGET")
   fi
   # build-dmg.sh handles inside-out codesigning and notarization after bundling slipstream-cli;
-  # strip Apple signing env vars here so empty CI secrets (e.g. APPLE_SIGNING_IDENTITY="")
-  # do not cause tauri-bundler to invoke `codesign --sign ""`.
+  # pass --no-sign and strip Apple signing env vars so tauri-bundler never attempts to sign
+  # prematurely (or with an empty APPLE_SIGNING_IDENTITY="") before slipstream-cli is added.
   env \
     -u APPLE_SIGNING_IDENTITY \
     -u APPLE_CERTIFICATE \
@@ -187,6 +187,10 @@ if [[ ! -d "$APP_PATH" ]]; then
   echo "Error: App bundle not found at $APP_PATH" >&2
   echo "Run without --skip-build or verify --target matches your build." >&2
   exit 1
+fi
+
+if [[ -z "${SIGN_IDENTITY//[[:space:]]/}" ]]; then
+  SIGN_IDENTITY=""
 fi
 
 if [[ -n "$SIGN_IDENTITY" ]]; then
@@ -229,6 +233,10 @@ hdiutil create \
   -format UDZO \
   -imagekey zlib-level=9 \
   "$DMG_PATH"
+
+if [[ -z "${SIGN_IDENTITY//[[:space:]]/}" ]]; then
+  SIGN_IDENTITY=""
+fi
 
 if [[ -n "$SIGN_IDENTITY" ]]; then
   echo "==> Signing $DMG_NAME..."
