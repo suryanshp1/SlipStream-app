@@ -5,7 +5,7 @@ use std::{
     net::SocketAddr,
     path::{Component, Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -929,42 +929,53 @@ impl Session {
     }
 
     async fn check_incoming_connection(
-        self: Arc<Self>,
+        session: Weak<Self>,
         addr: SocketAddr,
         kind: ConnectionKind,
         reader: BoxAsyncReadVectored,
         writer: BoxAsyncWrite,
     ) -> anyhow::Result<(Arc<TorrentStateLive>, CheckedIncomingConnection)> {
-        let rwtimeout = self
-            .peer_opts
-            .read_write_timeout
-            .unwrap_or_else(|| Duration::from_secs(10));
+        let (rwtimeout, enc_mode, known_hashes) = {
+            let session = session.upgrade().context("session is dead")?;
+            let rwtimeout = session
+                .peer_opts
+                .read_write_timeout
+                .unwrap_or_else(|| Duration::from_secs(10));
 
-        let incoming_ip = addr.ip();
-        if self.blocklist.has(incoming_ip) {
-            self.stats
-                .counters
-                .blocked_incoming
-                .fetch_add(1, Ordering::Relaxed);
-            bail!("Incoming ip {incoming_ip} is in blocklist");
-        }
-        if self.allowlist.as_ref().is_some_and(|l| !l.has(incoming_ip)) {
-            self.stats
-                .counters
-                .blocked_incoming
-                .fetch_add(1, Ordering::Relaxed);
-            bail!("Incoming ip {incoming_ip} is not in allowlist");
-        }
+            let incoming_ip = addr.ip();
+            if session.blocklist.has(incoming_ip) {
+                session
+                    .stats
+                    .counters
+                    .blocked_incoming
+                    .fetch_add(1, Ordering::Relaxed);
+                bail!("Incoming ip {incoming_ip} is in blocklist");
+            }
+            if session.allowlist.as_ref().is_some_and(|l| !l.has(incoming_ip)) {
+                session
+                    .stats
+                    .counters
+                    .blocked_incoming
+                    .fetch_add(1, Ordering::Relaxed);
+                bail!("Incoming ip {incoming_ip} is not in allowlist");
+            }
 
-        let enc_mode = self.connector.encryption_mode();
+            let enc_mode = session.connector.encryption_mode();
+            let known_hashes: Vec<[u8; 20]> = if enc_mode != slipstream_mse::EncryptionMode::Off {
+                session
+                    .db
+                    .read()
+                    .torrents
+                    .values()
+                    .map(|t| t.info_hash().0)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (rwtimeout, enc_mode, known_hashes)
+        };
+
         let (mut reader, writer) = if enc_mode != slipstream_mse::EncryptionMode::Off {
-            let known_hashes: Vec<[u8; 20]> = self
-                .db
-                .read()
-                .torrents
-                .values()
-                .map(|t| t.info_hash().0)
-                .collect();
             let combined = crate::peer_connection::CombinedRw { r: reader, w: writer };
             let mse_res = tokio::time::timeout(
                 rwtimeout,
@@ -990,18 +1001,21 @@ impl Session {
             .context("error reading handshake")?;
         trace!("received handshake from {addr}: {:?}", h);
 
-        if h.peer_id == self.peer_id {
-            bail!("seems like we are connecting to ourselves, ignoring");
-        }
+        let (id, torrent) = {
+            let session = session.upgrade().context("session is dead")?;
+            if h.peer_id == session.peer_id {
+                bail!("seems like we are connecting to ourselves, ignoring");
+            }
 
-        let (id, torrent) = self
-            .db
-            .read()
-            .torrents
-            .iter()
-            .find(|(_, t)| t.info_hash() == h.info_hash)
-            .map(|(id, t)| (*id, t.clone()))
-            .with_context(|| format!("didn't find a matching torrent {:?}", h.info_hash))?;
+            session
+                .db
+                .read()
+                .torrents
+                .iter()
+                .find(|(_, t)| t.info_hash() == h.info_hash)
+                .map(|(id, t)| (*id, t.clone()))
+                .with_context(|| format!("didn't find a matching torrent {:?}", h.info_hash))?
+        };
 
         let live = torrent
             .live_wait_initializing(Duration::from_secs(5))
@@ -1036,15 +1050,23 @@ impl Session {
                     match r {
                         Ok((addr, (read, write))) => {
                             trace!("accepted connection from {addr}");
-                            let session = session.upgrade().context("session is dead")?;
-                            let span = debug_span!(parent: session.rs(), "incoming", addr=%addr);
+                            let span = {
+                                let session = session.upgrade().context("session is dead")?;
+                                debug_span!(parent: session.rs(), "incoming", addr=%addr)
+                            };
                             futs.push(
-                                session.check_incoming_connection(addr, A::KIND, Box::new(read), Box::new(write))
-                                    .map_err(|e| {
-                                        debug!("error checking incoming connection: {e:#}");
-                                        e
-                                    })
-                                    .instrument(span)
+                                Self::check_incoming_connection(
+                                    session.clone(),
+                                    addr,
+                                    A::KIND,
+                                    Box::new(read),
+                                    Box::new(write),
+                                )
+                                .map_err(|e| {
+                                    debug!("error checking incoming connection: {e:#}");
+                                    e
+                                })
+                                .instrument(span)
                             );
                         }
                         Err(e) => {
@@ -2014,5 +2036,71 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(2),
             "resolve_magnet did not honor timeout promptly"
         );
+    }
+
+    #[tokio::test]
+    async fn test_session_drops_immediately_with_pending_incoming_handshake() {
+        crate::tests::test_util::setup_test_logging();
+        let tempdir = tempfile::TempDir::with_prefix("rqbit_drop_pending_hs").unwrap();
+        let session = super::Session::new_with_opts(
+            tempdir.path().to_owned(),
+            super::SessionOptions {
+                dht: None,
+                disable_local_service_discovery: true,
+                listen: Some(crate::listen::ListenerOptions {
+                    mode: crate::listen::ListenerMode::TcpOnly,
+                    listen_addr: (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+                    ..Default::default()
+                }),
+                connect: Some(crate::ConnectionOptions {
+                    peer_opts: Some(crate::PeerConnectionOptions {
+                        read_write_timeout: Some(std::time::Duration::from_secs(10)),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let addr = session.listen_addr().unwrap();
+        let _silent_peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+
+        // Let task_listener accept the connection and block inside check_incoming_connection.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let weak = std::sync::Arc::downgrade(&session);
+        drop(session);
+
+        crate::tests::test_util::wait_until(
+            || {
+                if weak.strong_count() != 0 {
+                    anyhow::bail!(
+                        "session still has {} strong references",
+                        weak.strong_count()
+                    );
+                }
+                Ok(())
+            },
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .expect("Session should drop immediately without waiting for handshake timeout");
+
+        let metrics = tokio::runtime::Handle::current().metrics();
+        crate::tests::test_util::wait_until(
+            || {
+                let alive = metrics.num_alive_tasks();
+                if alive != 0 {
+                    anyhow::bail!("metrics.num_alive_tasks() = {alive}, expected 0");
+                }
+                Ok(())
+            },
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .expect("Session tasks should cancel immediately after Session drops");
     }
 }
