@@ -20,8 +20,10 @@ jobs:
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           CONF_VERSION=$(node -e "console.log(require('./src-tauri/tauri.conf.json').version)")
-          if [[ "$TAG_VERSION" != "$CONF_VERSION" ]]; then
-            echo "Error: Git tag v$TAG_VERSION does not match src-tauri/tauri.conf.json version $CONF_VERSION" >&2
+          PKG_VERSION=$(node -e "console.log(require('./package.json').version)")
+          CARGO_VERSION=$(python3 -c "import tomllib; print(tomllib.load(open('./src-tauri/Cargo.toml', 'rb'))['package']['version'])")
+          if [[ "$TAG_VERSION" != "$CONF_VERSION" || "$TAG_VERSION" != "$PKG_VERSION" || "$TAG_VERSION" != "$CARGO_VERSION" ]]; then
+            echo "Error: Git tag v$TAG_VERSION mismatches manifests (tauri.conf.json=$CONF_VERSION, package.json=$PKG_VERSION, Cargo.toml=$CARGO_VERSION)" >&2
             exit 1
           fi
           echo "VERSION=$CONF_VERSION" >> "$GITHUB_ENV"
@@ -99,7 +101,7 @@ jobs:
               --target aarch64-apple-darwin \
               --sign "$APPLE_SIGNING_IDENTITY"
           else
-            echo "::notice::APPLE_SIGNING_IDENTITY not set; building unsigned DMG."
+            echo "::notice::APPLE_SIGNING_IDENTITY not set; building ad-hoc signed DMG (no Apple Developer ID)."
             ./scripts/build-dmg.sh --target aarch64-apple-darwin
           fi
 
@@ -125,13 +127,23 @@ jobs:
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
+          set -euo pipefail
           SHA256=$(awk '{print $1}' "release/Slipstream_${VERSION}_aarch64.dmg.sha256")
+          if [[ ! "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Error: Invalid SHA-256 '$SHA256' in release/Slipstream_${VERSION}_aarch64.dmg.sha256" >&2
+            exit 1
+          fi
+
           TAP_DIR="$RUNNER_TEMP/homebrew-tap"
           git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/suryanshp1/homebrew-tap.git" "$TAP_DIR"
           mkdir -p "$TAP_DIR/Casks"
           cp packaging/homebrew/slipstream.rb "$TAP_DIR/Casks/slipstream.rb"
           sed -i '' -E "s/^([[:space:]]*version \")[^\"]+(\")/\1${VERSION}\2/" "$TAP_DIR/Casks/slipstream.rb"
           sed -i '' -E "s/^([[:space:]]*sha256 \")[^\"]+(\")/\1${SHA256}\2/" "$TAP_DIR/Casks/slipstream.rb"
+
+          grep -qE "^[[:space:]]*version \"${VERSION}\"$" "$TAP_DIR/Casks/slipstream.rb"
+          grep -qE "^[[:space:]]*sha256 \"${SHA256}\"$" "$TAP_DIR/Casks/slipstream.rb"
+          ruby -c "$TAP_DIR/Casks/slipstream.rb"
 
           cd "$TAP_DIR"
           git config user.name "github-actions[bot]"

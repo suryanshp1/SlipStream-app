@@ -54,11 +54,11 @@ git push origin "vX.Y.Z"
 ```
 
 This triggers `.github/workflows/release-macos.yml` on `macos-15` (Apple Silicon), which:
-1. Verifies the `v*` tag matches `src-tauri/tauri.conf.json`.
+1. Verifies the `v*` tag matches `src-tauri/tauri.conf.json`, `package.json`, and `src-tauri/Cargo.toml`.
 2. Runs `cargo test --workspace`.
 3. Imports the Developer ID `.p12` certificate into a temporary keychain (when configured).
 4. Builds `Slipstream.app` + `slipstream-cli` via `./scripts/build-dmg.sh`.
-5. Signs inside-out with Hardened Runtime, notarizes via `xcrun notarytool`, and staples the Gatekeeper ticket.
+5. Ad-hoc signs inside-out (`codesign --force --sign -`) by default, or signs with Hardened Runtime, notarizes via `xcrun notarytool`, and staples the Gatekeeper ticket when `APPLE_*` secrets are configured.
 6. Generates `release/Slipstream_X.Y.Z_aarch64.dmg.sha256`.
 7. Creates GitHub Release `vX.Y.Z` and uploads `.dmg` + `.sha256`.
 8. Updates `suryanshp1/homebrew-tap` (`Casks/slipstream.rb`) if `HOMEBREW_TAP_TOKEN` is set.
@@ -70,14 +70,14 @@ This triggers `.github/workflows/release-macos.yml` on `macos-15` (Apple Silicon
 
 | Secret Name | Purpose |
 | :--- | :--- |
-| `APPLE_CERTIFICATE_P12_BASE64` | Base64-encoded Developer ID Application `.p12` |
-| `APPLE_CERTIFICATE_PASSWORD` | Password for the `.p12` export |
-| `APPLE_SIGNING_IDENTITY` | e.g. `Developer ID Application: Your Name (TEAMID)` |
-| `APPLE_API_KEY_P8_BASE64` | Base64-encoded App Store Connect `.p8` key |
-| `APPLE_API_KEY_ID` | App Store Connect Key ID |
-| `APPLE_API_ISSUER` | App Store Connect Issuer UUID |
 | `HOMEBREW_TAP_TOKEN` | Fine-grained PAT (`Contents: write`) for `suryanshp1/homebrew-tap` |
 | `WEB_DISPATCH_TOKEN` | Fine-grained PAT (`Contents: read`, `Actions: write`) for `suryanshp1/SlipStream-web` |
+| `APPLE_CERTIFICATE_P12_BASE64` | *(Optional)* Base64-encoded Developer ID Application `.p12` |
+| `APPLE_CERTIFICATE_PASSWORD` | *(Optional)* Password for the `.p12` export |
+| `APPLE_SIGNING_IDENTITY` | *(Optional)* e.g. `Developer ID Application: Your Name (TEAMID)` |
+| `APPLE_API_KEY_P8_BASE64` | *(Optional)* Base64-encoded App Store Connect `.p8` key |
+| `APPLE_API_KEY_ID` | *(Optional)* App Store Connect Key ID |
+| `APPLE_API_ISSUER` | *(Optional)* App Store Connect Issuer UUID |
 
 ---
 
@@ -85,9 +85,24 @@ This triggers `.github/workflows/release-macos.yml` on `macos-15` (Apple Silicon
 
 ```bash
 shasum -a 256 -c Slipstream_X.Y.Z_aarch64.dmg.sha256
-spctl -a -vvv -t open --context context:primary-signature Slipstream_X.Y.Z_aarch64.dmg
+hdiutil attach Slipstream_X.Y.Z_aarch64.dmg -nobrowse -readonly
+codesign --verify --deep --strict --verbose=2 /Volumes/Slipstream/Slipstream.app
+hdiutil detach /Volumes/Slipstream
+# If notarized with Developer ID:
+# spctl -a -vvv -t open --context context:primary-signature Slipstream_X.Y.Z_aarch64.dmg
 
+brew tap suryanshp1/tap
 brew update
-brew upgrade --cask slipstream
+brew install --cask slipstream # or: brew upgrade --cask slipstream
+xattr -cr /Applications/Slipstream.app # required for ad-hoc signed builds
 slipstream --help
 ```
+
+Confirm `https://suryanshp1.github.io/SlipStream-web` displays `vX.Y.Z` and the `.dmg` download link resolves.
+
+---
+
+## 6. Hotfix / Rollback Procedure
+
+- **If CI fails before publishing**: Fix the issue on `main`, delete the remote/local tag (`git tag -d vX.Y.Z && git push origin :refs/tags/vX.Y.Z`), re-tag, and push.
+- **If a broken release is already published**: Never overwrite an existing public tag. Mark the GitHub Release as *Pre-release* or add a warning, revert or fix on `main`, and release `vX.Y.(Z+1)`.

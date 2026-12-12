@@ -1,6 +1,6 @@
 cask "slipstream" do
   version "1.0.0"
-  sha256 "674547965e807e13b8a6efa1c978c8d43ed5e0333bb050dc3acccc185e971d9e"
+  sha256 "8840d2eb3a08ba33fbce62ecf6ea4f33418a489e647df2227d7b4477b42c6d0c"
 
   url "https://github.com/suryanshp1/SlipStream-app/releases/download/v#{version}/Slipstream_#{version}_aarch64.dmg"
   name "Slipstream"
@@ -13,23 +13,26 @@ cask "slipstream" do
   end
 
   depends_on arch: :arm64
-  depends_on macos: ">= :ventura"
+  depends_on macos: :ventura
 
   app "Slipstream.app"
   binary "#{appdir}/Slipstream.app/Contents/MacOS/slipstream-cli", target: "slipstream"
 
-  caveats <<~EOS
-    Slipstream is ad-hoc signed (not notarized with an Apple Developer ID).
-    To avoid macOS Gatekeeper blocking the app on first launch, install with:
-      brew install --cask --no-quarantine slipstream
-
-    If already installed without --no-quarantine, remove the quarantine flag:
-      xattr -cr /Applications/Slipstream.app
-  EOS
+  uninstall quit: "com.slipstream.app"
 
   zap trash: [
     "~/Library/Application Support/com.slipstream.app",
     "~/Library/Caches/com.slipstream.app",
     "~/Library/Preferences/com.slipstream.app.plist",
+    "~/Library/Saved Application State/com.slipstream.app.savedState",
   ]
+
+  caveats <<~EOS
+    Slipstream is ad-hoc signed (not notarized with an Apple Developer ID).
+    If macOS Gatekeeper blocks #{token} on first launch, remove the quarantine attribute:
+      xattr -cr #{appdir}/Slipstream.app
+
+    Or open Slipstream once, click Done, then allow it under:
+      System Settings -> Privacy & Security -> Security -> Open Anyway
+  EOS
 end

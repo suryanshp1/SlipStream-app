@@ -74,7 +74,20 @@ flowchart LR
 Grab the latest `Slipstream_<version>_aarch64.dmg` (with accompanying `.sha256` checksum) from the [Releases](https://github.com/suryanshp1/SlipStream-app/releases) page, open it, and drag **Slipstream.app** to `/Applications`.
 
 ### Option 2: Homebrew Cask
-A Homebrew Cask definition is included at [`packaging/homebrew/slipstream.rb`](packaging/homebrew/slipstream.rb). It installs `Slipstream.app` and symlinks `slipstream-cli` as `slipstream`.
+Install `Slipstream.app` (and symlink `slipstream-cli` as `slipstream`) via the personal Homebrew tap:
+
+```bash
+brew tap suryanshp1/tap
+brew install --cask slipstream
+```
+
+Because builds are ad-hoc signed (not notarized with an Apple Developer ID), clear the quarantine attribute if macOS Gatekeeper blocks first launch:
+
+```bash
+xattr -cr /Applications/Slipstream.app
+```
+
+The Cask definition lives at [`packaging/homebrew/slipstream.rb`](packaging/homebrew/slipstream.rb) and is synced automatically to `suryanshp1/homebrew-tap` on release.
 
 ---
 
